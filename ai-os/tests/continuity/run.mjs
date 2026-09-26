@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as core from "../../packages/backend/convex/lib/core.js";
-import { OfflineRefusal, openLocalCache, OUTBOX_OPERATIONS, reconstructResume, renderTaskView, verifyTaskView } from "../../packages/runtime/src/index.mjs";
+import { OfflineRefusal, openLocalCache, OUTBOX_OPERATION_ROLES, OUTBOX_OPERATIONS, reconstructResume, renderTaskView, verifyTaskView } from "../../packages/runtime/src/index.mjs";
 import { createConvexStateAdapter } from "../../packages/runtime/src/index.mjs";
 import { startFakeConvex } from "../fixtures/fake-convex-http.mjs";
 import { createMemoryDb } from "../fixtures/memory-db.mjs";
@@ -19,6 +19,7 @@ try {
   {
     const cache = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "coord@machine-1", role: "coordinator" } });
     assert.deepEqual([...OUTBOX_OPERATIONS], ["finalizeAttempt", "captureLesson"]);
+    assert.deepEqual(OUTBOX_OPERATION_ROLES, { finalizeAttempt: "worker", captureLesson: "coordinator" });
     // An outage cannot produce a locally self-authorized worker: claims and entries refuse.
     for (const operation of ["createTask", "assignTask", "claimTask", "markEntered", "reopenForRepair", "recordReview", "recordArtifact"]) {
       assert.throws(() => cache.enqueue(operation, { idempotencyKey: `k-${operation}` }), (error) => error instanceof OfflineRefusal && error.code === "requires-online", operation);
