@@ -18,7 +18,7 @@ export const READ_STATUSES = Object.freeze([
   "denied", // policy refused; fatal, no fallback
 ]);
 
-const DEFAULT_EXCLUDES = [
+export const DEFAULT_EXCLUDES = [
   /(^|\/)\.env(\.|$)/,
   /(^|\/)\.git(\/|$)/,
   /(^|\/)node_modules(\/|$)/,

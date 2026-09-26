@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
-import { resolveScope } from "./reader.mjs";
+import { DEFAULT_EXCLUDES, resolveScope } from "./reader.mjs";
 
 // Query-aware context assembly (S08). Deterministic lexical/structural retrieval over
 // an authorized source snapshot, scoped lessons and raw artifacts. Mandatory guidance
@@ -21,12 +22,30 @@ const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 const tokensOf = (text) => [...new Set(String(text).toLowerCase().match(/[a-z0-9_]+/g) ?? [])].filter((word) => word.length >= 3);
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
 
-// Chunk each file at top-level declarations. Identity binds path, range, content and tree.
-export function indexSnapshot({ repoRoot, tree, scope, excludes }) {
+// Git's blob id for these bytes, to prove the worktree file is the tree's file.
+const blobId = (bytes) => crypto.createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+
+function treeBlob(repoRoot, tree, filePath) {
+  try {
+    return execFileSync("git", ["rev-parse", `${tree}:${filePath}`], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+// Chunk each file at top-level declarations. Identity binds path, range, content and
+// tree; a file whose bytes differ from the named tree is not indexed under that tree.
+// Custom excludes add to the defaults (secrets, evaluator-only files); never replace them.
+export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
   if (!/^[0-9a-f]{40}$/.test(tree ?? "")) throw new Error("indexSnapshot needs the snapshot's git tree id");
-  const { resolved, errors } = resolveScope(repoRoot, scope, excludes ? { excludes } : undefined);
+  const { resolved, errors } = resolveScope(repoRoot, scope, { excludes: [...DEFAULT_EXCLUDES, ...excludes] });
   const chunks = [];
   for (const file of resolved) {
+    const expected = treeBlob(repoRoot, tree, file.path);
+    if (!expected || expected !== blobId(Buffer.from(file.lines.join("\n")))) {
+      errors.push(`${file.path}: worktree bytes do not match tree ${tree.slice(0, 12)}`);
+      continue;
+    }
     const starts = [];
     for (let index = file.startLine - 1; index < file.endLine; index += 1) {
       const match = DECLARATION.exec(file.lines[index]);
@@ -95,6 +114,8 @@ export function assembleContext({
     if (currentFileHashes && currentFileHashes[chunk.path] !== chunk.fileHash) return "file changed since it was indexed";
     return null;
   };
+  // A partly indexed scope cannot be reported ready: requested source would be missing.
+  const indexErrors = [...(index.errors ?? [])];
   const chunks = index.chunks.filter(allowed).filter((chunk) => {
     const stale = fresh(chunk);
     if (stale) rejected.push({ id: chunk.id, reason: stale });
@@ -153,9 +174,24 @@ export function assembleContext({
     used += estimateTokens(text);
   }
   const blockers = [];
+  if (indexErrors.length) blockers.push(`requested scope was only partly indexed: ${indexErrors.join("; ")}`);
   if (missingPins.length) blockers.push(`pinned spans unavailable (stale, unauthorized or absent): ${missingPins.join(", ")}`);
   if (expansionRequests.length) blockers.push(`critical callers outside scope need expansion: ${expansionRequests.map((request) => request.path).join(", ")}`);
   if (used > budgetTokens) blockers.push(`mandatory and critical context needs ${used} tokens; budget ${budgetTokens}: decompose the task`);
+
+  // Raw artifacts count against the budget; one that does not fit is delivered by
+  // reference (id + hash) with an explicit expansion, never as silently cut text.
+  const temporary = [];
+  for (const artifact of sharedArtifacts) {
+    const text = artifact.text ?? null;
+    const cost = text === null ? 0 : estimateTokens(text);
+    if (text !== null && used + cost > budgetTokens) {
+      temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text: null, expand: `artifact ${artifact.id} needs ${cost} tokens; request it explicitly` });
+      continue;
+    }
+    temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text });
+    used += cost;
+  }
 
   // Optional chunks: highest score first, largest level that still fits.
   const optional = chunks
@@ -182,11 +218,10 @@ export function assembleContext({
       used += estimateTokens(text);
     }
   }
-  const temporary = sharedArtifacts.map((artifact) => ({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text: artifact.text ?? null }));
   const prefixText = stablePrefix.map((item) => `${item.id}\n${item.text}`).join("\n\n");
   return {
     format: "ai-os-context-v1",
-    status: missingPins.length || expansionRequests.length ? "needs-expansion" : blockers.length ? "needs-decomposition" : "ready",
+    status: indexErrors.length || missingPins.length || expansionRequests.length ? "needs-expansion" : blockers.length ? "needs-decomposition" : "ready",
     query,
     scopeKey,
     tree: currentTree,
@@ -244,7 +279,8 @@ export function cacheReport({ host, capabilities = {}, usage = null, prefixDiges
 // activate the feature: success, omissions, cost and latency all have to hold up.
 export function contextActivationDecision({ baseline, candidate, minCases = 10 }) {
   const reasons = [];
-  if (candidate.cases !== baseline.cases) reasons.push("arms ran different case sets");
+  // Same frozen cases, by identity: equal counts of different cases do not compare.
+  if (!baseline.caseSetDigest || candidate.caseSetDigest !== baseline.caseSetDigest || candidate.cases !== baseline.cases) reasons.push("arms ran different case sets");
   if (candidate.cases < minCases) reasons.push(`only ${candidate.cases} frozen cases; need ${minCases}`);
   if (candidate.successes < baseline.successes) reasons.push(`task success fell ${baseline.successes} -> ${candidate.successes}`);
   if (candidate.criticalOmissions > baseline.criticalOmissions) reasons.push(`critical omissions rose ${baseline.criticalOmissions} -> ${candidate.criticalOmissions}`);
