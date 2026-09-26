@@ -14,9 +14,13 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
   const { task, records } = bundle;
   const checkpoints = records.artifacts.filter((artifact) => artifact.kind === "checkpoint" && artifact.inline).sort((a, b) => a.at - b.at);
   const latest = checkpoints.length ? JSON.parse(checkpoints.at(-1).inline) : null;
-  // Shared state that moved after the checkpoint (repair, reconcile, finalize) may
-  // have resolved its blockers: keep them as history for re-verification, not as blockers.
-  const checkpointSuperseded = Boolean(latest) && (task.updatedAt ?? 0) > checkpoints.at(-1).at;
+  // Only a resolving record after the checkpoint (a finished attempt, a reconciliation
+  // or a new review) can supersede its blockers; a reopen or timestamp bump cannot.
+  // Superseded blockers stay visible for re-check.
+  const checkpointAt = checkpoints.at(-1)?.at ?? Infinity;
+  const checkpointSuperseded =
+    Boolean(latest) &&
+    (records.events.some((event) => ["finalized", "reconciled"].includes(event.kind) && event.at > checkpointAt) || records.reviews.some((review) => review.at > checkpointAt));
   const findings = [];
   let currentHead = null;
   if (repoRoot && latest?.source?.headCommit) {
@@ -91,6 +95,7 @@ export function renderTaskView(resume) {
     "",
     "## Blockers",
     ...(resume.blockers.length ? resume.blockers.map((blocker) => `- ${blocker}`) : ["- none"]),
+    ...(resume.checkpointBlockersToRecheck?.length ? ["", "## Earlier blockers to re-check", ...resume.checkpointBlockersToRecheck.map((blocker) => `- ${blocker}`)] : []),
     "",
   ];
   const body = lines.join("\n");

@@ -32,7 +32,9 @@ try {
 
     const calls = [];
     let mode = "down";
+    const asWorker = () => ({ subject: "worker@machine-1", role: "worker" });
     const client = {
+      principalFor: asWorker,
       finalizeAttempt: async (args) => {
         calls.push(args.idempotencyKey);
         if (mode === "down") throw failure("unavailable");
@@ -72,10 +74,13 @@ try {
     assert.throws(() => openLocalCache(path.join(dir, "anon.db")).enqueue("captureLesson", { idempotencyKey: "a" }), /writer principal/);
     // A client that cannot perform a queued operation replays nothing.
     cache.enqueue("captureLesson", { identity: "lesson-z", idempotencyKey: "l3" });
-    await assert.rejects(cache.replay({ finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
+    await assert.rejects(cache.replay({ principalFor: asWorker, finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
+    // A client that would send the write as someone else (or will not say) replays nothing.
+    await assert.rejects(cache.replay({ ...client, principalFor: () => ({ subject: "coord@machine-1", role: "coordinator" }) }), /would send captureLesson as coordinator:coord@machine-1, not worker:worker@machine-1/);
+    await assert.rejects(cache.replay({ ...client, principalFor: undefined }), /undeclared principal/);
     assert.equal(cache.outbox().at(-1).state, "pending");
     // A queued lesson that lost to newer shared evidence is a conflict, not accepted.
-    const staleClient = { captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
+    const staleClient = { principalFor: asWorker, captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
     assert.deepEqual((await cache.replay(staleClient)).conflicts, [{ seq: 4, operation: "captureLesson", code: "stale-kept-as-history" }]);
     cache.resolveConflict(4, "drop");
     // Accepted items are never replayed again.
@@ -104,6 +109,7 @@ try {
     const { taskId, claim } = await claimed("lost-response");
     let loseResponse = true;
     const client = {
+      principalFor: () => ({ subject: "worker@machine-1", role: "worker" }),
       finalizeAttempt: async (args) => {
         const result = await mutate((tx) => core.finalizeAttempt(tx, worker, { ...args, now }));
         if (loseResponse) {
@@ -135,7 +141,12 @@ try {
     const scope = { projectId: "lab-demo", lab: null, audience: "participant" };
     const service = await startFakeConvex({ tokens: { c: "coord", w: "worker" }, grants: [{ subject: "coord", scope, roles: ["coordinator"] }, { subject: "worker", scope, roles: ["worker"] }], environment: "lab" });
     try {
-      const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => "c", workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true });
+      const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => "c", workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true, subjects: { coordinator: "coord", worker: "worker" } });
+      // A worker-stamped lesson would go out under the coordinator token: refused.
+      const workerCache = openLocalCache(path.join(dir, "adapter-worker.db"), { writer: { subject: "worker", role: "worker" } });
+      workerCache.enqueue("captureLesson", { scope, identity: "lesson-wrong-sender", status: "unverified", content: {}, evidence: {}, applicability: { paths: ["a"] }, evidenceAt: 1, idempotencyKey: "cap-wrong" });
+      await assert.rejects(workerCache.replay(state), /would send captureLesson as coordinator:coord/);
+      workerCache.close();
       const cache = openLocalCache(path.join(dir, "adapter.db"), { writer: { subject: "coord", role: "coordinator" } });
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
       assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
@@ -144,6 +155,23 @@ try {
     } finally {
       await service.close();
     }
+  }
+
+  // --- A cache written by the previous schema: reads are dropped, queued writes kept
+  // but never replayed as anyone automatically.
+  {
+    const file = path.join(dir, "legacy.db");
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const old = new DatabaseSync(file);
+    old.exec("CREATE TABLE reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key)); CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
+    old.prepare("INSERT INTO reads VALUES ('k', 's', '1', NULL, 1)").run();
+    old.prepare("INSERT INTO outbox (idempotency_key, operation, args, state, created_at) VALUES ('old-1', 'finalizeAttempt', '{}', 'pending', 1)").run();
+    old.close();
+    const upgraded = openLocalCache(file, { writer: { subject: "worker@machine-1", role: "worker" } });
+    assert.equal(upgraded.legacyPending(), 1);
+    assert.equal((await upgraded.read("k", "s", null, { principal: { subject: "worker@machine-1", role: "worker" }, online: false })).missing, true);
+    assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker" }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
+    upgraded.close();
   }
 
   // --- Read cache: scoped, labelled stale offline, purged on revocation, rebuildable.
@@ -263,8 +291,11 @@ try {
     // A checkpoint's own blockers become re-check items once shared state moved past it.
     const blockedCheckpoint = { ...bundle, records: { ...bundle.records, artifacts: bundle.records.artifacts.map((item) => item.kind === "checkpoint" ? { ...item, inline: JSON.stringify({ ...JSON.parse(item.inline), blockers: ["review found 2 issues"], uncertainEffects: [] }) } : item) } };
     const lastCheckpointAt = Math.max(...blockedCheckpoint.records.artifacts.filter((item) => item.kind === "checkpoint").map((item) => item.at));
-    assert.deepEqual(reconstructResume({ bundle: { ...blockedCheckpoint, task: { ...bundle.task, updatedAt: lastCheckpointAt - 1 } }, artifactAvailable: () => true }).blockers, ["review found 2 issues"]);
-    const moved = reconstructResume({ bundle: { ...blockedCheckpoint, task: { ...bundle.task, updatedAt: lastCheckpointAt + 1 } }, artifactAvailable: () => true });
+    const withEvents = (...kinds) => ({ ...blockedCheckpoint, records: { ...blockedCheckpoint.records, events: [...blockedCheckpoint.records.events, ...kinds.map((kind) => ({ kind, at: lastCheckpointAt + 1 }))] } });
+    // A reopen (or any timestamp bump) does not resolve anything.
+    assert.deepEqual(reconstructResume({ bundle: withEvents("reopened-for-repair"), artifactAvailable: () => true }).blockers, ["review found 2 issues"]);
+    const moved = reconstructResume({ bundle: withEvents("reopened-for-repair", "finalized"), artifactAvailable: () => true });
+    assert.match(renderTaskView(moved), /## Earlier blockers to re-check\n- review found 2 issues/);
     assert.deepEqual(moved.blockers, []);
     assert.deepEqual(moved.checkpointBlockersToRecheck, ["review found 2 issues"]);
     // Uncertain attempts block, including after a restore that kept them in previousState.

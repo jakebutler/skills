@@ -70,6 +70,9 @@ export async function createConvexStateAdapter({
   timeoutMs = 20_000,
   allowedHostSuffixes,
   allowLoopbackHttp = false,
+  // Host-declared subjects behind each token, for replay attribution checks. The
+  // service still authenticates the token; a wrong declaration fails closed there.
+  subjects = {},
 }) {
   if (!expectedEnvironment) throw new SharedStateError("invalid-config", "expectedEnvironment is required");
   const origin = validateConvexUrl(url, { allowedHostSuffixes, allowLoopbackHttp });
@@ -107,6 +110,10 @@ export async function createConvexStateAdapter({
     markEntered: (args) => worker.mutation("state:markEntered", args),
     finalizeAttempt: (args) => worker.mutation("state:finalizeAttempt", args),
     releaseAttempt: (args) => worker.mutation("state:releaseAttempt", args),
+    principalFor: (operation) => {
+      const role = ["captureLesson", "lessonsFor", "recordArtifact", "recordReview", "createTask", "assignTask", "reopenForRepair", "reconcileAttempt", "exportTask"].includes(operation) ? "coordinator" : "worker";
+      return subjects[role] ? { subject: subjects[role], role } : null;
+    },
     // Last generation this client observed from the service (claims and reads).
     currentGeneration: () => generation,
   };

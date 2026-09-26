@@ -21,6 +21,12 @@ export class OfflineRefusal extends Error {
 export function openLocalCache(file, { writer = null } = {}) {
   const writerKey = writer?.subject && writer?.role ? `${writer.role}:${writer.subject}` : null;
   const db = new DatabaseSync(file);
+  // Caches written by an earlier version lack principal columns. Reads are disposable;
+  // queued writes are kept but stamped as legacy, so they are never replayed as
+  // anyone automatically.
+  const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+  if (columns("reads").length && !columns("reads").includes("principal")) db.exec("DROP TABLE reads");
+  if (columns("outbox").length && !columns("outbox").includes("principal")) db.exec("ALTER TABLE outbox ADD COLUMN principal TEXT NOT NULL DEFAULT 'legacy:unowned'");
   db.exec(`
     CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
     CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);
@@ -43,11 +49,16 @@ export function openLocalCache(file, { writer = null } = {}) {
 
   // Replay in order. Accepted once (idempotency makes repeats safe); a conflict stops
   // replay for re-read; unknown outcomes stay pending for the next attempt.
-  // client must be authenticated as this handle's writer principal.
+  // The client must say which principal it sends each operation as
+  // (principalFor(operation) -> { subject, role }); anything but this handle's writer
+  // refuses the whole replay before sending, so a token swap cannot re-attribute writes.
   async function replay(client) {
     if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
     for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending' AND principal = ?").all(writerKey).map((row) => row.operation))) {
       if (typeof client[operation] !== "function") throw new Error(`replay client cannot ${operation}; nothing was replayed`);
+      const sender = typeof client.principalFor === "function" ? client.principalFor(operation) : null;
+      const senderKey = sender?.subject && sender?.role ? `${sender.role}:${sender.subject}` : null;
+      if (senderKey !== writerKey) throw new Error(`replay client would send ${operation} as ${senderKey ?? "an undeclared principal"}, not ${writerKey}; nothing was replayed`);
     }
     const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
     // An unresolved conflict blocks everything queued after it until it is resolved.
@@ -119,6 +130,7 @@ export function openLocalCache(file, { writer = null } = {}) {
       const changed = db.prepare("UPDATE outbox SET state = ?, error = NULL WHERE seq = ? AND state = 'conflict' AND principal = ?").run(action === "drop" ? "dropped" : "pending", seq, writerKey).changes;
       if (!changed) throw new Error(`outbox item ${seq} is not in conflict`);
     },
+    legacyPending: () => db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = 'legacy:unowned'").get().n,
     outbox: () => db.prepare("SELECT seq, idempotency_key, principal, operation, state, error FROM outbox ORDER BY seq").all(),
     purgeScope: (scopeKey) => db.prepare("DELETE FROM reads WHERE scope_key = ?").run(scopeKey),
     close: () => db.close(),
