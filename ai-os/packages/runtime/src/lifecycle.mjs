@@ -39,6 +39,12 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
 
   function register({ attemptId, permitId, routeId, deadline, leaseExpiresAt, continuation = null, cancel = null }) {
     if (state !== "active") throw new Error(`session is ${state}; no new attempts`);
+    if (attempts.has(attemptId)) throw new Error(`attempt ${attemptId} is already registered`);
+    const permitRecord = dispatcher.permits().find((item) => item.id === permitId);
+    if (!permitRecord || permitRecord.state !== "reserved") throw new Error(`permit ${permitId} is not a reserved dispatcher permit`);
+    // The drain route comes from the permit, not from the caller.
+    if (routeId !== permitRecord.routeId) throw new Error(`route ${routeId} does not match permit route ${permitRecord.routeId}`);
+    if (!Number.isFinite(deadline) || !Number.isFinite(leaseExpiresAt)) throw new Error("attempts need a finite deadline and lease");
     attempts.set(attemptId, { attemptId, permitId, routeId, deadline, leaseExpiresAt, continuation, cancel, status: "registered", revoked: false });
     return attemptId;
   }
@@ -59,11 +65,23 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
     return { ok: true };
   }
 
+  // Record an unknown ending so the permit stays charged and can be reconciled.
+  function markUncertain(attempt, status) {
+    const permitRecord = dispatcher.permits().find((item) => item.id === attempt.permitId);
+    if (permitRecord?.state === "entered") dispatcher.settle(attempt.permitId, { outcome: "uncertain" });
+    attempt.status = status;
+  }
+
   function close() {
     if (state !== "active") return { state, admitted: [], interrupted: [] };
     dispatcher.close();
     state = "draining";
     cutoff = now();
+    // Release every still-reserved permit, including ones never registered here.
+    const registeredPermits = new Set([...attempts.values()].map((attempt) => attempt.permitId));
+    for (const permitRecord of dispatcher.permits()) {
+      if (permitRecord.state === "reserved" && !registeredPermits.has(permitRecord.id)) dispatcher.release(permitRecord.id);
+    }
     const admitted = [];
     const interrupted = [];
     for (const attempt of attempts.values()) {
@@ -76,7 +94,7 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
           attempt.status = "draining";
           admitted.push(attempt.attemptId);
         } else {
-          attempt.status = "interrupted";
+          markUncertain(attempt, "interrupted");
           interrupted.push(attempt.attemptId);
         }
       }
@@ -94,11 +112,13 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
     if (attempt.revoked) return deny("attempt authority revoked");
     if (DRAIN_FORBIDDEN_STEPS.includes(kind) && state !== "active") return deny(`${kind} is not allowed after close`);
     if (!DRAIN_ALLOWED_STEPS.includes(kind) && !DRAIN_FORBIDDEN_STEPS.includes(kind)) return deny(`unknown step ${kind}`);
-    if (state === "active") return attempt.status === "running" ? { ok: true } : deny(`attempt is ${attempt.status}`);
-    if (attempt.status !== "draining") return deny(`attempt is ${attempt.status}`);
+    const expected = state === "active" ? "running" : "draining";
+    if (attempt.status !== expected) return deny(`attempt is ${attempt.status}`);
+    // Deadline and lease bound every step, active or draining.
     const time = now();
     if (time >= attempt.deadline) return deny("absolute deadline reached");
     if (time >= attempt.leaseExpiresAt) return deny("lease expired");
+    if (state === "active") return { ok: true };
     if (kind === "model-call" && routeId !== attempt.routeId) return deny("a draining attempt keeps its original route");
     return { ok: true };
   }
@@ -107,6 +127,9 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
   function renewLease(attemptId, requestedUntil) {
     const attempt = attempts.get(attemptId);
     if (!attempt || attempt.revoked || state === "cancelled") return { ok: false, reason: "no authority" };
+    const time = now();
+    if (time >= attempt.leaseExpiresAt) return { ok: false, reason: "lease already expired; renewal cannot restore authority" };
+    if (time >= attempt.deadline) return { ok: false, reason: "absolute deadline reached" };
     if (state !== "active") {
       const rule = attempt.continuation;
       if (!rule || !(rule.authorizedAt <= cutoff)) return { ok: false, reason: "no continuation rule authorized before close" };
@@ -124,15 +147,43 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
     if (attempt) attempt.revoked = true;
   }
 
-  // Report how an admitted attempt ended; drain ends when none remain.
+  function settleDrain() {
+    if (state === "draining" && ![...attempts.values()].some((item) => item.status === "draining")) state = "paused";
+  }
+
+  // Report how an attempt ended. Endings already recorded as uncertain (interrupted,
+  // cancelled, timed out) are reconciled instead of re-settled.
   function finish(attemptId, { outcome, usage = null }) {
     const attempt = attempts.get(attemptId);
     if (!attempt) throw new Error(`unknown attempt ${attemptId}`);
-    if (!["running", "draining", "cancel-requested", "interrupted"].includes(attempt.status)) throw new Error(`attempt is ${attempt.status}`);
-    dispatcher.settle(attempt.permitId, { outcome, usage });
+    if (["running", "draining"].includes(attempt.status)) {
+      dispatcher.settle(attempt.permitId, { outcome, usage });
+    } else if (["cancel-requested", "interrupted", "timed-out"].includes(attempt.status)) {
+      if (outcome !== "uncertain") dispatcher.reconcile(attempt.permitId, { observed: "completed", usage });
+    } else {
+      throw new Error(`attempt is ${attempt.status}`);
+    }
     attempt.status = `finished-${outcome}`;
-    if (state === "draining" && ![...attempts.values()].some((item) => item.status === "draining")) state = "paused";
+    settleDrain();
     return attempt.status;
+  }
+
+  // Bounded drain: stop admitted attempts past their deadline or lease and record
+  // their endings as uncertain, so the session can reach paused.
+  async function reap() {
+    const reaped = [];
+    const time = now();
+    for (const attempt of attempts.values()) {
+      if (!["running", "draining"].includes(attempt.status)) continue;
+      if (time < attempt.deadline && time < attempt.leaseExpiresAt) continue;
+      try {
+        await attempt.cancel?.();
+      } catch {}
+      markUncertain(attempt, "timed-out");
+      reaped.push(attempt.attemptId);
+    }
+    settleDrain();
+    return { reaped, state };
   }
 
   // Cancel requests termination; it never finishes the assignment.
@@ -145,7 +196,7 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
         dispatcher.release(attempt.permitId);
         attempt.status = "not-started-after-cancel";
       } else if (["running", "draining"].includes(attempt.status)) {
-        attempt.status = "cancel-requested";
+        markUncertain(attempt, "cancel-requested");
         let delivered = false;
         try {
           delivered = attempt.cancel ? Boolean(await attempt.cancel()) : false;
@@ -169,6 +220,7 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
     renewLease,
     revoke,
     finish,
+    reap,
     get state() {
       return state;
     },

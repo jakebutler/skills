@@ -107,6 +107,55 @@ assert.ok(DRAIN_FORBIDDEN_STEPS.every((step) => !DRAIN_ALLOWED_STEPS.includes(st
   assert.ok(dispatcher.usage().credits > 0, "cancelled in-flight spend stays charged until reconciled");
 }
 
+// Active sessions also enforce deadline and lease; renewal cannot revive an expired lease.
+{
+  const { session, clock } = scenario({ survivesParent: true });
+  clock.now += 10_001;
+  assert.match(session.authorizeStep("A", { kind: "edit" }).reason, /lease expired/);
+  assert.match(session.renewLease("A", clock.now + 5_000).reason, /already expired/);
+  const drained = scenario({ survivesParent: true });
+  drained.session.close();
+  drained.clock.now += 10_001;
+  assert.equal(drained.session.renewLease("A", drained.clock.now + 5_000).ok, false, "the pre-close rule cannot revive an expired lease");
+}
+
+// Interrupted and cancelled attempts become reconcilable uncertain permits.
+{
+  const { session, dispatcher } = scenario({ survivesParent: false });
+  session.close();
+  assert.equal(dispatcher.permits().find((item) => item.id === session.attempts().find((a) => a.attemptId === "A").permitId).state, "uncertain");
+  assert.equal(session.finish("A", { outcome: "success", usage: { tokens: 10, credits: 0.1 } }), "finished-success");
+  assert.equal(dispatcher.permits().find((item) => item.state === "reconciled-completed")?.state, "reconciled-completed");
+}
+
+// Stalled drains are reaped at the deadline and the session reaches paused.
+{
+  const { session, dispatcher, clock, cancelCount } = scenario({ survivesParent: true });
+  session.close();
+  clock.now += 61_000;
+  const reaped = await session.reap();
+  assert.deepEqual(reaped, { reaped: ["A"], state: "paused" });
+  assert.equal(cancelCount(), 1);
+  assert.ok(dispatcher.permits().some((item) => item.state === "uncertain"));
+}
+
+// Registration is validated: unique ids, real reserved permits, route from the permit.
+{
+  const fixture = dispatchFixture();
+  const session = createSession({ dispatcher: fixture.dispatcher, now: () => fixture.clock.now });
+  const p = fixture.dispatcher.permit(fixture.request(glm));
+  assert.throws(() => session.register({ attemptId: "X", permitId: p.id, routeId: "do:deepseek-v4.1-flash", deadline: 1e9, leaseExpiresAt: 1e9 }), /does not match permit route/);
+  assert.throws(() => session.register({ attemptId: "X", permitId: "permit-999", routeId: glm.id, deadline: 1e9, leaseExpiresAt: 1e9 }), /not a reserved dispatcher permit/);
+  session.register({ attemptId: "X", permitId: p.id, routeId: glm.id, deadline: 1e9, leaseExpiresAt: 1e9 });
+  assert.throws(() => session.register({ attemptId: "X", permitId: p.id, routeId: glm.id, deadline: 1e9, leaseExpiresAt: 1e9 }), /already registered/);
+  // A permit reserved but never registered is released at close.
+  const orphan = fixture.dispatcher.permit(fixture.request(glm));
+  const before = fixture.dispatcher.usage().credits;
+  session.close();
+  assert.equal(fixture.dispatcher.permits().find((item) => item.id === orphan.id).state, "released");
+  assert.equal(fixture.dispatcher.usage().credits, before - 1, "both unlaunched reservations are returned");
+}
+
 // Checkpoint: reconstructs the task without a transcript; storage failure is visible.
 const checkpointFields = {
   taskId: "task-1",
