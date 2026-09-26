@@ -68,6 +68,7 @@ try {
   // A validly hashed patch is still rejected unless it is the exact patch from
   // the leased workspace and stays within that lease's permitted paths.
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("glm-5.3") }).reason, /exact patch collected from the leased workspace/);
+  assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: a.patch.patch, patchHash: a.patch.patchHash, identity: null }).reason, /author identity is missing or malformed/);
   const outOfScope = lane.lease("O", { holder: "worker-out", permittedPaths: ["src/**"] });
   write(outOfScope.dir, "docs/out-of-scope.md", "must not apply\n");
   const leakedManifest = lane.manifest();
@@ -119,7 +120,7 @@ try {
   const mutatingLane = createIntegrationLane({ sourceRepo: source, baseCommit: base, root: path.join(root, "mutating-lane"), provenance, isClosed: () => false });
   const mutating = writeChange(mutatingLane, "M", "worker-m", { "src/config.mjs": "export const SCALE = 11;\n" });
   assert.equal(mutatingLane.submit({ taskId: "M", leaseId: mutating.leased.leaseId, baseCommit: mutating.leased.baseCommit, patch: mutating.patch.patch, patchHash: mutating.patch.patchHash, identity: identity("glm-5.3") }).accepted, true);
-  const mutatingCandidate = mutatingLane.integrate({ checks: [{ command: ["node", "-e", "require('node:fs').writeFileSync('src/config.mjs', 'tampered\\n')"], timeoutMs: 10_000 }] });
+  const mutatingCandidate = mutatingLane.integrate({ checks: [{ command: ["node", "-e", "const fs=require('node:fs'); const {execFileSync}=require('node:child_process'); fs.writeFileSync('src/config.mjs', 'tampered\\n'); execFileSync('git', ['add', 'src/config.mjs']); execFileSync('git', ['-c', 'user.email=check@invalid', '-c', 'user.name=check', 'commit', '-qm', 'check mutation']);"], timeoutMs: 10_000 }] });
   assert.equal(mutatingCandidate.status, "combined-checks-failed");
   assert.equal(mutatingCandidate.checks.at(-1).passed, false);
   mutatingLane.cleanup();
@@ -145,8 +146,13 @@ try {
   assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${pending.leaseId}.patch`), "utf8").includes("in progress"));
   assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${late.leased.leaseId}.patch`), "utf8").includes("late"), "superseded leases are preserved too");
   assert.ok(fs.statSync(path.join(preservedDir, "patches", `${large.leaseId}.patch`)).size > 2 * 1024 * 1024, "large patches survive preservation");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(preservedDir, "manifest.json"), "utf8")).head, lane.head());
-  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch is not the exact patch collected from the leased workspace", "leased workspace is not an eligible patch", "patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
+  const savedManifest = JSON.parse(fs.readFileSync(path.join(preservedDir, "manifest.json"), "utf8"));
+  assert.equal(savedManifest.head, lane.head());
+  assert.ok(manifest.candidates[0].checks.length > 0);
+  assert.equal(manifest.candidates[0].tree, first.tree);
+  assert.ok(savedManifest.candidates[0].checks.length > 0);
+  assert.equal(savedManifest.candidates[0].tree, first.tree);
+  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch is not the exact patch collected from the leased workspace", "author identity is missing or malformed", "leased workspace is not an eligible patch", "patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
   assert.ok(manifest.quarantine.every((item) => typeof item.patch === "string"), "quarantined payloads remain inspectable");
   assert.equal(manifest.cleanup.owner, "integration-lane");
   assert.equal(crypto.createHash("sha256").update(a.patch.patch).digest("hex"), manifest.submissions[0].patchHash);

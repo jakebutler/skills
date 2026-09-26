@@ -121,6 +121,14 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (preservedDir) fs.writeFileSync(path.join(preservedDir, "manifest.json"), JSON.stringify(manifest(), null, 2));
     return { accepted: false, reason };
   };
+  const validAuthorIdentity = (identity) => Boolean(
+    identity?.verified === true
+      && typeof identity.observedModel === "string"
+      && identity.observedModel.length > 0
+      && Array.isArray(identity.families)
+      && identity.families.length > 0
+      && identity.families.every((family) => typeof family === "string" && family.length > 0),
+  );
 
   // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
   function submit({ taskId, leaseId, baseCommit: patchBase, patch, patchHash, identity, attemptId }) {
@@ -133,6 +141,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (patchBase !== current.base) return reject(entry, "patch base differs from the lease base: produce a new candidate");
     if (sha256(patch) !== patchHash) return reject(entry, "patch content does not match its hash");
     if (submissions.some((item) => item.patchHash === patchHash)) return reject(entry, "duplicate of accepted work");
+    if (!validAuthorIdentity(identity)) return reject(entry, "author identity is missing or malformed");
     let collected;
     try {
       collected = collectPatch(current.dir, { baseCommit: current.base, permittedPaths: current.permittedPaths });
@@ -162,10 +171,13 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (!Array.isArray(checks) || !checks.length) throw new Error("at least one combined check is required");
     const checkWorkspace = prepareWorkspace({ sourceRepo: integration.dir, baseCommit: head, root });
     owned.push(checkWorkspace.dir);
+    const expectedTree = git(integration.dir, ["rev-parse", "HEAD^{tree}"]).trim();
     const results = runChecks(checkWorkspace.dir, checks);
     const dirtyCheckWorkspace = git(checkWorkspace.dir, ["status", "--porcelain", "--untracked-files=all"]).trim();
-    if (dirtyCheckWorkspace) {
-      results.push({ command: "integration check workspace clean", exitCode: 1, timedOut: false, tests: null, passed: false, outputExcerpt: "checks modified the clean candidate workspace" });
+    const checkedHead = git(checkWorkspace.dir, ["rev-parse", "HEAD"]).trim();
+    const checkedTree = git(checkWorkspace.dir, ["rev-parse", "HEAD^{tree}"]).trim();
+    if (dirtyCheckWorkspace || checkedHead !== head || checkedTree !== expectedTree) {
+      results.push({ command: "integration check workspace unchanged", exitCode: 1, timedOut: false, tests: null, passed: false, outputExcerpt: "checks modified or committed the clean candidate workspace" });
     }
     const candidate = {
       id: `candidate-${candidates.length + 1}`,
@@ -193,7 +205,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths: [...permittedPaths], base, state, reason: reason ?? null })),
       submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families: [...families] })),
       quarantine: quarantine.map(({ taskId, leaseId, patchHash, patch, reason }) => ({ taskId, leaseId, patchHash, patch, reason })),
-      candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes: [...includes] })),
+      candidates: candidates.map((candidate) => structuredClone(candidate)),
       cleanup: { owner: "integration-lane", dirs: [...owned] },
     };
   }
