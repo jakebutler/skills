@@ -331,7 +331,10 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && (![existing.request.family, event.request.family].every(Boolean) || existing.request.family === event.request.family)
       && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
       && ((lifecycleDedupAliases(existing).has(event.dedupKey) || lifecycleDedupAliases(event).has(existing.dedupKey))
-        || (/^(?:event|inference):[a-f0-9]{64}$/.test(existing.dedupKey) && /^(?:event|inference):[a-f0-9]{64}$/.test(event.dedupKey)))
+        || (Boolean(existing.attemptId || existing.request.inferenceId || existing.details.permitId)
+          && Boolean(event.attemptId || event.request.inferenceId || event.details.permitId)
+          && /^(?:event|inference):[a-f0-9]{64}$/.test(existing.dedupKey)
+          && /^(?:event|inference):[a-f0-9]{64}$/.test(event.dedupKey)))
       && (existing.details.settlementId === event.details.settlementId
         || existing.details.settlementId === null
         || event.details.settlementId === null));
@@ -480,6 +483,7 @@ function lifecycleDedupAliases(event) {
       ? [`_invalid:${permit.legacyDigest}`, `invalid:${permit.legacyDigest}`]
       : [];
   if (inferenceId) {
+    aliases.add(`inference:${inferenceId}`);
     aliases.add(`inference:${inferenceId}:${kind}`);
     for (const value of permitAliases) aliases.add(`inference:${inferenceId}:${kind}:${value}`);
   }

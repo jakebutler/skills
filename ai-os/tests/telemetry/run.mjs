@@ -248,6 +248,21 @@ explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-ex
 explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-explicit", taskId: "task-explicit", attemptId: "attempt-explicit", inferenceId: "inference-explicit", details: { permitId: "permit-explicit" }, dedupKey: "reservation:two", cost: { credits: 1 } });
 assert.equal(explicitDistinctLifecycleKeys.report().reconciliation.reservations, 2, "unrelated explicit lifecycle keys remain separate");
 
+const initialInferenceKeySnapshot = createTelemetryLedger();
+initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, dedupKey: "inference:inference-initial", cost: { credits: 1 } });
+initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, cost: { credits: 1 } });
+assert.equal(initialInferenceKeySnapshot.report().reconciliation.reservations, 1, "initial inference-only keys migrate to current generated keys");
+
+const hashShapedExplicitKeys = createTelemetryLedger();
+hashShapedExplicitKeys.emit({ kind: "reservation", sessionId: "session-hash", taskId: "task-hash", dedupKey: `event:${"a".repeat(64)}`, cost: { credits: 1 } });
+hashShapedExplicitKeys.emit({ kind: "reservation", sessionId: "session-hash", taskId: "task-hash", dedupKey: `event:${"b".repeat(64)}`, cost: { credits: 1 } });
+assert.equal(hashShapedExplicitKeys.report().reconciliation.reservations, 2, "hash-shaped explicit keys remain authoritative without a lifecycle anchor");
+
+const sparseGeneratedEvents = createTelemetryLedger();
+sparseGeneratedEvents.emit({ kind: "reservation", sessionId: "session-sparse", taskId: "task-sparse", cost: { credits: 1 } });
+sparseGeneratedEvents.emit({ kind: "reservation", sessionId: "session-sparse", taskId: "task-sparse", request: { provider: "openai" }, cost: { credits: 2 } });
+assert.equal(sparseGeneratedEvents.report().reconciliation.reservations, 2, "unanchored sparse events do not merge across metadata gaps");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];
