@@ -515,8 +515,11 @@ function structurallyGrounded(evidence) {
   const sourceOk = sources.some((source) => typeof source?.path === "string" && /^[0-9a-f]{64}$/.test(source?.fileHash ?? "") && typeof source?.quote === "string" && source.quote.trim());
   const tree = evidence?.groundedTree;
   if (!/^[0-9a-f]{40}$/.test(tree ?? "")) return false;
-  const passing = checks.some((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && check?.headTree === tree);
-  const failing = checks.some((check) => check?.exitCode !== 0 && (check?.headTree === tree || !/^[0-9a-f]{40}$/.test(check?.headTree ?? "")));
+  const passes = checks.filter((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && /^[0-9a-f]{40}$/.test(check?.headTree ?? ""));
+  const passing = passes.some((check) => check.headTree === tree);
+  // The marker cannot hide a recorded failure on any tree that also has a pass.
+  const passedTrees = new Set(passes.map((check) => check.headTree));
+  const failing = checks.some((check) => check?.exitCode !== 0 && (check?.headTree === tree || passedTrees.has(check?.headTree) || !/^[0-9a-f]{40}$/.test(check?.headTree ?? "")));
   return sourceOk && passing && !failing;
 }
 

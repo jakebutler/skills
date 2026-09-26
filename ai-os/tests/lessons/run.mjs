@@ -218,6 +218,10 @@ assert.equal(currentFailure.status, "unverified");
 const { groundedTree: _omit, ...treeless } = candidate.evidence;
 const noTree = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-no-tree", status: "verified", content: { guidance: "g" }, evidence: treeless, applicability: { paths: ["src/v.ts"] }, evidenceAt: 100, idempotencyKey: "cap-notree", now }));
 assert.equal(noTree.status, "unverified");
+// Choosing another passing tree as the marker cannot hide a failure on a tree that also passed.
+const treeB = "b".repeat(40);
+const hidden = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-hidden-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [check, { ...check, headTree: treeB }, { ...check, headTree: treeB, exitCode: 1 }] }, applicability: { paths: ["src/u.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hidden", now }));
+assert.equal(hidden.status, "unverified");
 // A row captured before evidenceHash existed is still recognized as a duplicate.
 await run((tx) => tx.patch(historical.lessonId, { evidenceHash: undefined }));
 const legacyReplay = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-historical-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderFailure, check] }, applicability: { paths: ["src/y.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hist-2", now }));
