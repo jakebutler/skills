@@ -80,7 +80,8 @@ try {
   for (const file of walk(extractDir)) {
     const text = fs.readFileSync(file, "utf8");
     assert.ok(!text.includes(workspace), `${file} leaks the author's checkout path`);
-    assert.ok(!/ai-os-implementation|\.env\b|BEGIN [A-Z ]*PRIVATE KEY/.test(text), `${file} contains private-state markers`);
+    assert.ok(!/(^|\/)\.env(\.|$)/.test(path.relative(extractDir, file)), `${file} is an environment file`);
+    assert.ok(!/ai-os-implementation|BEGIN [A-Z ]*PRIVATE KEY/.test(text), `${file} contains private-state markers`);
   }
 
   // Clean consumer in a differently named directory: idempotent binding that preserves product config.
