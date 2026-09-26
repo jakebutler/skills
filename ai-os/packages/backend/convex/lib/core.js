@@ -83,7 +83,12 @@ export async function migrateScopeKeys(db, { table, cursor = null, limit = 100, 
   let changed = 0;
   let merged = 0;
   for (const record of page.page) {
-    if (table === "grants" && record.mergedInto) continue;
+    // Tombstones: explicit mergedInto, or the earlier exact form ending in this row's id.
+    const legacyTombstone = record.revoked && String(record.scopeKey).endsWith(`#merged:${record._id}`);
+    if (table === "grants" && (record.mergedInto || legacyTombstone)) {
+      if (!record.mergedInto) await db.patch(record._id, { mergedInto: "legacy-tombstone" });
+      continue;
+    }
     const key = scopeKey(record.scope);
     if (record.scopeKey === key) continue;
     if (table === "grants") {

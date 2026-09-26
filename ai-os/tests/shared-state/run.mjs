@@ -93,7 +93,9 @@ const merged = await run((tx) => requireScope(tx, legacySubject, { projectId: "l
 assert.deepEqual([...merged.grant.roles].sort(), ["coordinator", "worker"]);
 // A tombstone from an older key version is still recognized by a later migration.
 await run(async (tx) => {
-  for (const grant of await tx.query("grants").collect()) if (grant.mergedInto) await tx.patch(grant._id, { scopeKey: `v1-format-key#merged:${grant._id}` });
+  for (const grant of await tx.query("grants").collect()) {
+    if (grant.mergedInto) await tx.patch(grant._id, { scopeKey: `v1-format-key#merged:${grant._id}`, mergedInto: undefined });
+  }
 });
 const rerun = await migrateAll("grants", 50);
 assert.deepEqual([rerun.changed, rerun.merged], [0, 0], "reruns skip tombstones (of any key version) and are idempotent");
