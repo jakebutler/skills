@@ -118,7 +118,7 @@ const redactedDetailId = (key, value) => {
   return {
     kind: REDACTED_DETAIL_ID.kind,
     digest: digest(`${key}:${typeof value}:${serialized}`).slice(0, 32),
-    legacyDigest: digest(`${key}:${String(value)}`).slice(0, 32),
+    ...(typeof value === "string" ? { legacyDigest: digest(`${key}:${value}`).slice(0, 32) } : {}),
   };
 };
 const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind
@@ -174,7 +174,7 @@ function redactDetails(details, { allowLegacyMarkers = false } = {}) {
     else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
     else if (DETAIL_ID_KEYS.has(key)) {
-      const legacy = allowLegacyMarkers && typeof value === "string" ? legacyRedactedDetailId.exec(value) : null;
+      const legacy = allowLegacyMarkers && typeof value === "string" && !SAFE_DETAIL_ID.test(value) ? legacyRedactedDetailId.exec(value) : null;
       if (isRedactedDetailId(value)) output[key] = { kind: value.kind, ...(value.digest ? { digest: value.digest } : {}), ...(value.legacyDigest ? { legacyDigest: value.legacyDigest } : {}) };
       else if (legacy) output[key] = { kind: REDACTED_DETAIL_ID.kind, legacyDigest: legacy[1] };
       else if (typeof value === "string" && SAFE_DETAIL_ID.test(value)) output[key] = value;
@@ -319,12 +319,16 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && compatibleLifecycle(existing, event));
     return candidates.length === 1 ? candidates[0] : null;
   };
-  const semanticDuplicate = (event) => {
+  const semanticDuplicate = (event, inputHasExplicitDedupKey) => {
+    if (inputHasExplicitDedupKey || !["reservation", "settlement", "attempt", "provider-observation"].includes(event.kind)) return null;
     const candidates = [...events.values()].filter((existing) => existing.kind === event.kind
       && existing.sessionId === event.sessionId
       && existing.taskId === event.taskId
       && existing.attemptId === event.attemptId
       && existing.request.inferenceId === event.request.inferenceId
+      && existing.request.provider === event.request.provider
+      && existing.request.model === event.request.model
+      && existing.request.family === event.request.family
       && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
       && (existing.details.settlementId === event.details.settlementId
         || existing.details.settlementId === null
@@ -350,7 +354,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       permitId: event.details.permitId ?? null,
     })))}`;
     const existing = events.get(event.dedupKey);
-    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event);
+    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event, Boolean(input && typeof input === "object" && input.dedupKey));
     let storedKey = event.dedupKey;
     if (!duplicate) {
       const observation = observationMatch(event);

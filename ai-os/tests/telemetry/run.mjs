@@ -218,6 +218,21 @@ malformedPermitTypes.emit({ kind: "reservation", inferenceId: "inference-types",
 malformedPermitTypes.emit({ kind: "reservation", inferenceId: "inference-types", attemptId: "attempt-types", details: { permitId: [1] } });
 assert.equal(malformedPermitTypes.report().reconciliation.reservations, 2, "distinct malformed permit values retain separate identities");
 
+const explicitReviewEvents = createTelemetryLedger();
+explicitReviewEvents.emit({ kind: "review", sessionId: "session-review", taskId: "task-review", dedupKey: "review-one", details: { findingsCount: 1 } });
+explicitReviewEvents.emit({ kind: "review", sessionId: "session-review", taskId: "task-review", dedupKey: "review-two", details: { findingsCount: 2 } });
+assert.equal(explicitReviewEvents.report().reviews.events, 2, "explicit non-lifecycle dedup keys remain authoritative");
+
+const legacyMarkerTypeCollision = createTelemetryLedger();
+legacyMarkerTypeCollision.emit({ kind: "reservation", schemaVersion: 1, eventId: "legacy-marker", dedupKey: "legacy-marker-key", sessionId: "session-marker-type", taskId: "task-marker-type", attemptId: "attempt-marker-type", details: { permitId: "_invalid:5671e89878fa30fffbebf3b2f0124fd8" } });
+legacyMarkerTypeCollision.emit({ kind: "reservation", sessionId: "session-marker-type", taskId: "task-marker-type", attemptId: "attempt-marker-type", details: { permitId: ["bad permit!"] } });
+assert.equal(legacyMarkerTypeCollision.report().reconciliation.reservations, 2, "legacy string markers do not absorb malformed non-string identities");
+
+const validMarkerSnapshot = createTelemetryLedger();
+validMarkerSnapshot.emit({ kind: "reservation", schemaVersion: 1, eventId: "valid-marker", dedupKey: "valid-marker-key", sessionId: "session-valid-marker", taskId: "task-valid-marker", attemptId: "attempt-valid-marker", details: { permitId: "invalid:5671e89878fa30fffbebf3b2f0124fd8" } });
+validMarkerSnapshot.emit({ kind: "reservation", sessionId: "session-valid-marker", taskId: "task-valid-marker", attemptId: "attempt-valid-marker", details: { permitId: "bad permit!" } });
+assert.equal(validMarkerSnapshot.report().reconciliation.reservations, 2, "valid permit IDs are not reclassified as legacy markers");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];
