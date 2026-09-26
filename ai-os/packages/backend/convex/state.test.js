@@ -78,6 +78,20 @@ describe("shared state on the Convex runtime mock", () => {
     expect(again.records.attempts.every((attempt) => attempt.state === "restored")).toBe(true);
   });
 
+  test("scope-key migration pages through a table with a continuation cursor", async () => {
+    const { t, coord } = await setup();
+    await coord.mutation("state:createTask", { scope: scopeA, title: "api", idempotencyKey: "k1" });
+    let cursor = null;
+    let pages = 0;
+    for (;;) {
+      const result = await t.mutation("state:migrateScopeKeys", { table: "grants", cursor, limit: 2 });
+      pages += 1;
+      if (result.done) break;
+      cursor = result.nextCursor;
+    }
+    expect(pages).toBeGreaterThanOrEqual(2);
+  });
+
   test("artifacts reject credentials", async () => {
     const { coord } = await setup();
     const { taskId } = await coord.mutation("state:createTask", { scope: scopeA, title: "api", idempotencyKey: "k1" });

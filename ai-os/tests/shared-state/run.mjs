@@ -71,12 +71,12 @@ await run((tx) => tx.insert("grants", { table: "grants", subject: legacySubject.
 await assert.rejects(() => run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker")), code(/forbidden/));
 // Mixed-version rollout: a v2 grant is issued before the old one is migrated.
 await run((tx) => grantScope(tx, { subject: legacySubject.subject, scope: { projectId: "legacy" }, roles: ["coordinator"], now }));
-async function migrateAll(table, limit) {
-  let cursor = 0;
+async function migrateAll(table, limit, maxBytes) {
+  let cursor = null;
   let batches = 0;
   const totals = { changed: 0, merged: 0 };
   for (;;) {
-    const result = await run((tx) => migrateScopeKeys(tx, { table, cursor, limit, now }));
+    const result = await run((tx) => migrateScopeKeys(tx, { table, cursor, limit, ...(maxBytes ? { maxBytes } : {}), now }));
     totals.changed += result.changed;
     totals.merged += result.merged;
     batches += 1;
@@ -109,7 +109,17 @@ for (let index = 0; index < 3; index += 1) {
 const firstBatch = await run((tx) => migrateScopeKeys(tx, { table: "artifacts", limit: 500, maxBytes: 40_000, now }));
 assert.equal(firstBatch.processed, 1, "a large record fills the byte budget");
 assert.equal(firstBatch.done, false);
-assert.equal((await migrateAll("artifacts", 500)).changed, 2, "the rest continues from the cursor");
+const rest = await migrateAll("artifacts", 500, 40_000);
+assert.equal(firstBatch.changed + rest.changed, 3, "every record is migrated exactly once across pages");
+assert.equal((await migrateAll("artifacts", 500)).changed, 0);
+await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "grants", maxBytes: 10, now })), code(/invalid-request/));
+
+// Ids containing the tombstone marker are still migrated; bigint values do not break it.
+await run((tx) => tx.insert("grants", { table: "grants", subject: "marker@m", scope: { projectId: "p#merged:x" }, scopeKey: "stale", roles: ["worker"], revoked: false, at: now }));
+await run((tx) => tx.insert("reservations", { table: "reservations", taskId: "t", scope: { projectId: "legacy" }, scopeKey: "stale", kind: "budget", value: 10n ** 20n, at: now }));
+await migrateAll("grants", 50);
+await migrateAll("reservations", 50);
+await run((tx) => requireScope(tx, { subject: "marker@m" }, { projectId: "p#merged:x" }, "worker"));
 await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "secrets", now })), code(/invalid-request/));
 await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "grants", limit: 10_000, now })), code(/invalid-request/));
 

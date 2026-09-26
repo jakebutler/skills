@@ -56,6 +56,21 @@ export function createMemoryDb() {
           if (found.length > 1) throw new Error(`unique() matched ${found.length} rows in ${table}`);
           return found[0] ?? null;
         },
+        // Convex-like pagination: stable order, opaque cursor, bounded rows/bytes.
+        async paginate({ numItems, cursor = null, maximumBytesRead = Infinity }) {
+          const rowsInOrder = (await builder.collect()).sort((a, b) => a._creationTime - b._creationTime || String(a._id).localeCompare(String(b._id)));
+          const start = cursor ? rowsInOrder.findIndex((row) => row._id === cursor) + 1 : 0;
+          const page = [];
+          let bytes = 0;
+          for (const row of rowsInOrder.slice(start)) {
+            const size = JSON.stringify(row, (key, value) => (typeof value === "bigint" ? value.toString() : value)).length;
+            if (page.length >= numItems || (page.length > 0 && bytes + size > maximumBytesRead)) break;
+            bytes += size;
+            page.push(row);
+          }
+          const last = page.at(-1);
+          return { page, isDone: start + page.length >= rowsInOrder.length, continueCursor: last ? last._id : cursor };
+        },
         async take(limit) {
           return (await builder.collect()).slice(0, limit);
         },

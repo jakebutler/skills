@@ -66,27 +66,22 @@ export function scopeKey({ projectId, lab = null, audience = "participant" }) {
 const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine"];
 
 // Explicit, resumable migration for persisted keys whenever the encoding changes.
-// Each call handles at most `limit` records of one table in creation order and
-// returns a cursor; keys are recomputed from each record's stored scope. A grant
-// that would collide with an existing grant for the same subject is merged into it.
-export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, maxBytes = 4 * 1024 * 1024, now }) {
+// Each call handles one page of one table via Convex pagination, bounded by rows
+// and bytes read, and returns Convex's opaque continuation cursor. Keys are
+// recomputed from each record's stored scope. A grant that would collide with a
+// grant already issued under the new key is merged into it (never lifting a
+// revocation) and left as an exact-form tombstone.
+const tombstoneKey = (record) => `${scopeKey(record.scope)}#merged:${record._id}`;
+
+export async function migrateScopeKeys(db, { table, cursor = null, limit = 100, maxBytes = 4 * 1024 * 1024, now }) {
   if (!SCOPED_TABLES.includes(table)) throw new StateError("invalid-request", `unknown table ${table}`);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new StateError("invalid-request", "limit must be 1..500");
-  const batch = await db
-    .query(table)
-    .withIndex("by_creation_time", (q) => q.gt("_creationTime", cursor))
-    .take(limit);
+  if (!Number.isInteger(maxBytes) || maxBytes < 1024 || maxBytes > 8 * 1024 * 1024) throw new StateError("invalid-request", "maxBytes must be 1 KiB..8 MiB");
+  const page = await db.query(table).paginate({ numItems: limit, cursor, maximumBytesRead: maxBytes });
   let changed = 0;
   let merged = 0;
-  let bytes = 0;
-  let processed = 0;
-  for (const record of batch) {
-    // Bound the batch by data volume too; the cursor resumes at the next record.
-    const size = JSON.stringify(record).length;
-    if (processed > 0 && bytes + size > maxBytes) break;
-    bytes += size;
-    processed += 1;
-    if (String(record.scopeKey).includes("#merged:")) continue; // tombstone from an earlier run
+  for (const record of page.page) {
+    if (table === "grants" && record.scopeKey === tombstoneKey(record)) continue;
     const key = scopeKey(record.scope);
     if (record.scopeKey === key) continue;
     if (table === "grants") {
@@ -95,12 +90,10 @@ export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, max
         .withIndex("by_subject_scope", (q) => q.eq("subject", record.subject).eq("scopeKey", key))
         .unique();
       if (existing && existing._id !== record._id) {
-        // The grant issued under the new key is newer: its revocation stands, and a
-        // revoked legacy grant contributes nothing.
         if (!existing.revoked && !record.revoked) {
           await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...record.roles])] });
         }
-        await db.patch(record._id, { revoked: true, scopeKey: `${key}#merged:${record._id}` });
+        await db.patch(record._id, { revoked: true, scopeKey: tombstoneKey(record) });
         merged += 1;
         continue;
       }
@@ -108,9 +101,7 @@ export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, max
     await db.patch(record._id, { scopeKey: key });
     changed += 1;
   }
-  const done = processed === batch.length && batch.length < limit;
-  const nextCursor = processed ? batch[processed - 1]._creationTime : cursor;
-  return { table, changed, merged, processed, done, nextCursor, version: SCOPE_KEY_VERSION, at: now };
+  return { table, changed, merged, processed: page.page.length, done: page.isDone, nextCursor: page.continueCursor, version: SCOPE_KEY_VERSION, at: now };
 }
 
 export async function requireScope(db, principal, scope, role) {
