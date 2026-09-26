@@ -120,17 +120,18 @@ try {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     const oldRoleDb = new DatabaseSync(oldRoleFile);
     oldRoleDb.exec("CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
-    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 1)").run("old-lesson", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'conflict', 'stale-revision: old cache', 1)").run("old-lesson", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson" }));
     oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 2)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
     oldRoleDb.close();
     const upgradedRoleCache = openLocalCache(oldRoleFile, { writer: { subject: "worker@machine-1", role: "worker" } });
-    assert.equal(upgradedRoleCache.outbox()[0].state, "quarantined");
+    assert.equal(upgradedRoleCache.outbox()[0].state, "quarantined-wrong-role");
+    assert.deepEqual(upgradedRoleCache.wrongRoleQuarantined()[0].args, { idempotencyKey: "old-lesson" });
     const replayed = [];
     const roleClient = {
       principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: roleClient[operation] }),
       finalizeAttempt: async (args) => { replayed.push(args.idempotencyKey); return { accepted: true }; },
     };
-    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 1, conflicts: [], pending: 0 });
     assert.deepEqual(replayed, ["new-finalize"]);
     upgradedRoleCache.close();
 
