@@ -14,6 +14,7 @@ export * from "./lifecycle.mjs";
 export * from "./policy.mjs";
 export * from "./protocol.mjs";
 export * from "./reader.mjs";
+export * from "./skills.mjs";
 export * from "./review.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

@@ -10,6 +10,7 @@ import {
   INSTRUCTIONS_DIR,
   loadInstructionRegistry,
   measureAutoLoaded,
+  renderFragment,
   selectInstructions,
   validateInstructionRegistry,
   validateManifest,
@@ -18,7 +19,12 @@ import { readRegistry, selectSkills } from "../../scripts/skill-registry.mjs";
 
 const workspace = path.resolve(import.meta.dirname, "../..");
 const { registry, texts } = loadInstructionRegistry();
-const rootText = fs.readFileSync(path.join(workspace, "root/AGENTS.template.md"), "utf8");
+const templateText = fs.readFileSync(path.join(workspace, "root/AGENTS.template.md"), "utf8");
+// Instance bindings for every placeholder in the root and fragments.
+const bindings = Object.fromEntries(
+  [...new Set([templateText, ...Object.values(texts)].join("\n").match(/\{\{[A-Z_]+\}\}/g))].map((token) => [token.slice(2, -2), `bound-${token.slice(2, -2).toLowerCase()}`]),
+);
+const rootText = renderFragment(templateText, bindings).text;
 const claudeText = fs.readFileSync(path.join(workspace, "root/CLAUDE.template.md"), "utf8");
 const ids = (task) => selectInstructions(registry, task).selected.map((item) => item.id).sort();
 
@@ -72,21 +78,34 @@ assert.equal(globToRegExp("app/**").test("apps/x"), false);
 const skillRegistry = readRegistry();
 const task = { taskClass: "implement", surfaces: ["ui", "copy"], copy: "supplied", paths: ["app/page.tsx"], roles: ["coordinator"] };
 const skills = selectSkills(skillRegistry, { taskClass: "implement", surfaces: ["ui", "copy"], copy: "supplied" }).selected.map(({ id, digest }) => ({ id, digest }));
-const manifest = buildInstructionManifest({ registry, texts, rootText, task, skills });
+const manifest = buildInstructionManifest({ registry, texts, rootText, task, skills, bindings });
 assert.equal(manifest.ok, true, manifest.errors.join("; "));
+assert.ok(manifest.fragments.every((fragment) => !/\{\{/.test(fragment.text)), "fragments are rendered with instance values");
+assert.match(manifest.fragments.find((fragment) => fragment.id === "verification").text, /bound-test_command/);
+// Unbound instance values, an unrendered root and a missing skill selection fail.
+assert.match(buildInstructionManifest({ registry, texts, rootText, task, skills }).errors.join(), /unbound instance values/);
+assert.match(buildInstructionManifest({ registry, texts, rootText: templateText, task, skills, bindings }).errors.join(), /root instructions still contain placeholders/);
+assert.match(buildInstructionManifest({ registry, texts, rootText, task, bindings }).errors.join(), /skill selection was not run/);
 assert.deepEqual(manifest.skills.map((skill) => skill.id).sort(), ["impeccable", "tdd"]);
 assert.ok(manifest.fragments.every((fragment) => fragment.digest === fragmentDigest(texts[fragment.id])));
 assert.ok(manifest.totals.bytes <= registry.budgets.manifestMaxBytes);
-assert.deepEqual(validateManifest(manifest, registry, texts), []);
+assert.deepEqual(validateManifest(manifest, registry, texts, { rootText, bindings }), []);
+assert.match(validateManifest(manifest, registry, texts, { bindings }).join(), /current root instructions are required/);
+assert.match(validateManifest(manifest, registry, texts, { rootText: `${rootText}\nnew rule\n`, bindings }).join(), /root instructions changed/);
+assert.match(validateManifest(manifest, registry, texts, { rootText, bindings: { ...bindings, TEST_COMMAND: "pnpm test" } }).join(), /renders differently/);
+// A newly applicable fragment (same registry version) forces a rebuild.
+const widened = structuredClone(registry);
+widened.fragments.find((fragment) => fragment.id === "auth").mandatory = true;
+assert.match(validateManifest(manifest, widened, texts, { rootText, bindings }).join(), /applicable fragments changed/);
 
 // Revoked, changed or missing rules cannot be silently reused.
 const revoked = structuredClone(registry);
 revoked.fragments.find((fragment) => fragment.id === "ui").status = "revoked";
-assert.match(validateManifest(manifest, revoked, texts).join(), /ui was revoked/);
+assert.match(validateManifest(manifest, revoked, texts, { rootText, bindings }).join(), /ui was revoked/);
 assert.match(selectInstructions(revoked, task).errors.join(), /ui applies but is revoked/);
-assert.match(validateManifest(manifest, registry, { ...texts, ui: `${texts.ui}\nnew rule\n` }).join(), /ui changed/);
-assert.match(buildInstructionManifest({ registry, texts: { ...texts, ui: null }, rootText, task }).errors.join(), /ui: file missing/);
-assert.match(validateManifest(manifest, { ...registry, version: "2" }, texts).join(), /registry changed/);
+assert.match(validateManifest(manifest, registry, { ...texts, ui: `${texts.ui}\nnew rule\n` }, { rootText, bindings }).join(), /ui changed/);
+assert.match(buildInstructionManifest({ registry, texts: { ...texts, ui: null }, rootText, task, skills, bindings }).errors.join(), /ui: file missing/);
+assert.match(validateManifest(manifest, { ...registry, version: "2" }, texts, { rootText, bindings }).join(), /registry changed/);
 
 // Unknown helpers and conflicts are reported, not guessed.
 const broken = structuredClone(registry);
@@ -104,24 +123,45 @@ assert.match(validateInstructionRegistry(minting, texts).join(), /cannot declare
 assert.match(validateInstructionRegistry(registry, { ...texts, auth: "edited\n" }).join(), /auth: content changed/);
 
 // An oversized root fails the manifest.
-assert.match(buildInstructionManifest({ registry, texts, rootText: "x\n".repeat(201), task }).errors.join(), /201 lines/);
+assert.match(buildInstructionManifest({ registry, texts, rootText: "x\n".repeat(201), task, skills, bindings }).errors.join(), /201 lines/);
+// An invalid registry fails manifest construction instead of silently omitting guidance.
+const typo = structuredClone(registry);
+typo.fragments.find((fragment) => fragment.id === "ui").when = { pathz: ["**/*.tsx"] };
+assert.match(buildInstructionManifest({ registry: typo, texts, rootText, task, skills, bindings }).errors.join(), /unknown predicate pathz/);
 
 // The root references only commands that exist: exercise `ai-os instructions`.
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-instructions-"));
 try {
   fs.writeFileSync(path.join(temp, "AGENTS.md"), rootText);
+  fs.mkdirSync(path.join(temp, ".ai"));
+  fs.writeFileSync(path.join(temp, ".ai/ai-os.json"), JSON.stringify({ instructionBindings: bindings }));
   const cli = path.join(workspace, "packages/runtime/bin/ai-os.mjs");
-  const ok = spawnSync(process.execPath, [cli, "instructions", "--task", JSON.stringify({ taskClass: "migration" })], { cwd: temp, encoding: "utf8" });
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.ok(JSON.parse(ok.stdout).fragments.some((fragment) => fragment.id === "migrations"));
+  const run = (args) => spawnSync(process.execPath, [cli, "instructions", ...args], { cwd: temp, encoding: "utf8" });
+  const skillArgs = ["--skill-registry", path.join(workspace, "skills/registry.json"), "--skill-root", path.resolve(workspace, "..")];
+  const uiTask = JSON.stringify({ taskClass: "implement", surfaces: ["ui", "copy"], copy: "supplied", paths: ["app/page.tsx"] });
+  const ok = run(["--task", uiTask, ...skillArgs]);
+  assert.equal(ok.status, 0, ok.stdout.slice(-800));
+  const cliManifest = JSON.parse(ok.stdout);
+  assert.deepEqual(cliManifest.skills.map((skill) => skill.id).sort(), ["impeccable", "tdd"], "the CLI selects and digest-checks skills itself");
+  assert.equal(run(["--task", uiTask]).status, 1, "skill selection is required unless explicitly disabled");
+  assert.equal(run(["--task", JSON.stringify({ taskClass: "migration" }), "--no-skills"]).status, 0);
+  assert.equal(run(["--task", JSON.stringify({ taskClass: "implement", requestedSkills: ["gsd"] }), ...skillArgs]).status, 1, "removed skills are blockers");
+  // The adapter and its imports are measured against the auto-load budget.
+  fs.writeFileSync(path.join(temp, "CLAUDE.md"), "@AGENTS.md\n@docs/manual.md\n");
+  fs.mkdirSync(path.join(temp, "docs"));
+  fs.writeFileSync(path.join(temp, "docs/manual.md"), "x\n".repeat(5_000));
+  const bloated = run(["--task", "{}", "--no-skills"]);
+  assert.equal(bloated.status, 1);
+  assert.match(JSON.parse(bloated.stdout).errors.join(), /not an allowed automatic import/);
+  fs.rmSync(path.join(temp, "CLAUDE.md"));
   fs.writeFileSync(path.join(temp, "AGENTS.md"), "x\n".repeat(250));
-  assert.equal(spawnSync(process.execPath, [cli, "instructions", "--task", "{}"], { cwd: temp, encoding: "utf8" }).status, 1);
+  assert.equal(run(["--task", "{}", "--no-skills"]).status, 1);
   fs.rmSync(path.join(temp, "AGENTS.md"));
-  assert.equal(spawnSync(process.execPath, [cli, "instructions", "--task", "{}"], { cwd: temp, encoding: "utf8" }).status, 1);
+  assert.equal(run(["--task", "{}", "--no-skills"]).status, 1);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }
-for (const command of rootText.matchAll(/`ai-os ([a-z]+)[^`]*`/g)) {
+for (const command of templateText.matchAll(/`ai-os ([a-z]+)[^`]*`/g)) {
   assert.ok(["binding", "instructions", "version"].includes(command[1]), `root references unimplemented command ai-os ${command[1]}`);
 }
 

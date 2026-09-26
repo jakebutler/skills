@@ -247,6 +247,25 @@ try {
   fs.rmSync(temp, { recursive: true, force: true });
 }
 
+// The runtime module (shipped to consumers) is the single implementation behind the
+// workspace wrapper; its vocabulary and repo-root-explicit API behave the same.
+import * as runtimeSkills from "../../packages/runtime/src/skills.mjs";
+{
+  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const direct = runtimeSkills.readSkillRegistry(path.join(repoRoot, "ai-os/skills/registry.json"));
+  assert.deepEqual(runtimeSkills.validateSkillRegistry(direct, { repoRoot }), []);
+  assert.deepEqual(runtimeSkills.SKILL_PROFILES, ["codex-do", "do-open-only"]);
+  for (const entry of direct.skills) {
+    assert.ok(runtimeSkills.REGISTRY_STATUSES.includes(entry.status));
+    for (const taskClass of entry.applicability?.taskClasses ?? []) assert.ok(runtimeSkills.TASK_CLASSES.includes(taskClass));
+    for (const surface of entry.applicability?.surfaces ?? []) assert.ok(runtimeSkills.SURFACES.includes(surface));
+    for (const mode of entry.applicability?.copyModes ?? []) assert.ok(runtimeSkills.COPY_MODES.includes(mode));
+    for (const effect of [...(entry.effects ?? []), ...(entry.mentionedEffects ?? [])]) assert.ok(runtimeSkills.EFFECTS.includes(effect));
+  }
+  assert.ok(runtimeSkills.skillPlaceholders(repoRoot, "skills/impeccable").includes("command_prefix"));
+  assert.ok(runtimeSkills.detectEffects(repoRoot, "skills/convex/convex-quickstart").includes("install"));
+}
+
 // Instruction size is measured for every eligible body.
 const sizes = measureSkills(registry);
 assert.equal(sizes.length, registry.skills.filter((entry) => entry.status === "eligible").length);

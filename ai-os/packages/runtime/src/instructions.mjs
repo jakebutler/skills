@@ -119,15 +119,40 @@ export function selectInstructions(registry, task) {
   return { selected: [...selected.values()], errors: [...new Set(errors)] };
 }
 
-export function buildInstructionManifest({ registry, texts, rootText, task, skills = [] }) {
-  const { selected, errors } = selectInstructions(registry, task);
-  const fragments = selected.map(({ id, reasons }) => {
+const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+
+// Fragments are package-owned templates; the instance's bindings (for example from
+// `.ai/ai-os.json` instructionBindings) fill repository-specific values.
+export function renderFragment(text, bindings = {}) {
+  const unresolved = new Set();
+  const rendered = text.replace(PLACEHOLDER, (whole, key) => {
+    if (Object.hasOwn(bindings, key)) return String(bindings[key]);
+    unresolved.add(key);
+    return whole;
+  });
+  return { text: rendered, unresolved: [...unresolved].sort() };
+}
+
+// `skills` must come from the skill selector (ids with verified digests).
+export function buildInstructionManifest({ registry, texts, rootText, task, skills, bindings = {} }) {
+  const errors = validateInstructionRegistry(registry, texts);
+  const selection = selectInstructions(registry, task);
+  errors.push(...selection.errors);
+  if (!Array.isArray(skills)) errors.push("skill selection was not run; pass the selector's result (or [] for none)");
+  const fragments = selection.selected.map(({ id, reasons }) => {
     const entry = registry.fragments.find((fragment) => fragment.id === id);
     const text = texts[id];
-    if (text === null || text === undefined) errors.push(`${id}: file missing`);
-    else if (fragmentDigest(text) !== entry.digest) errors.push(`${id}: content does not match its registered digest`);
-    return { id, version: entry.version, digest: entry.digest, reasons, lines: text ? lineCount(text) : 0, bytes: text ? Buffer.byteLength(text) : 0 };
+    if (text === null || text === undefined) {
+      errors.push(`${id}: file missing`);
+      return { id, version: entry.version, digest: entry.digest, reasons, lines: 0, bytes: 0, text: null };
+    }
+    if (fragmentDigest(text) !== entry.digest) errors.push(`${id}: content does not match its registered digest`);
+    const rendered = renderFragment(text, bindings);
+    if (rendered.unresolved.length) errors.push(`${id}: unbound instance values ${rendered.unresolved.join(", ")}`);
+    return { id, version: entry.version, digest: entry.digest, renderedDigest: sha256(rendered.text), reasons, lines: lineCount(rendered.text), bytes: Buffer.byteLength(rendered.text), text: rendered.text };
   });
+  const rootPlaceholders = renderFragment(rootText, {}).unresolved;
+  if (rootPlaceholders.length) errors.push(`root instructions still contain placeholders: ${rootPlaceholders.join(", ")}`);
   const root = { digest: sha256(rootText), lines: lineCount(rootText), bytes: Buffer.byteLength(rootText) };
   const totalBytes = root.bytes + fragments.reduce((sum, fragment) => sum + fragment.bytes, 0);
   if (root.lines > registry.budgets.rootMaxLines) errors.push(`root has ${root.lines} lines; limit ${registry.budgets.rootMaxLines}`);
@@ -136,20 +161,34 @@ export function buildInstructionManifest({ registry, texts, rootText, task, skil
     format: "ai-os-instruction-manifest-v1",
     registryVersion: registry.version,
     task,
+    bindingsDigest: sha256(JSON.stringify(bindings, Object.keys(bindings).sort())),
     root,
     fragments,
-    skills,
+    skills: Array.isArray(skills) ? skills : null,
     totals: { bytes: totalBytes },
     ok: errors.length === 0,
     errors,
   };
 }
 
-// A manifest built earlier is only reusable while every fragment is still active and
-// byte-identical.
-export function validateManifest(manifest, registry, texts) {
+// A manifest built earlier is only reusable if rebuilding it now, from the current
+// registry, fragments, root and bindings, yields the same selection and bytes.
+export function validateManifest(manifest, registry, texts, { rootText, bindings = {} } = {}) {
   const errors = [];
   if (manifest.registryVersion !== registry.version) errors.push(`registry changed from ${manifest.registryVersion} to ${registry.version}; rebuild`);
+  if (typeof rootText !== "string") errors.push("current root instructions are required to revalidate a manifest");
+  else if (sha256(rootText) !== manifest.root.digest) errors.push("root instructions changed since the manifest was built");
+  const current = selectInstructions(registry, manifest.task);
+  const before = manifest.fragments.map((fragment) => fragment.id).sort().join(",");
+  const now = current.selected.map((fragment) => fragment.id).sort().join(",");
+  if (before !== now) errors.push(`applicable fragments changed (${before} -> ${now}); rebuild`);
+  errors.push(...current.errors);
+  for (const fragment of manifest.fragments) {
+    const text = texts[fragment.id];
+    if (typeof text === "string" && fragment.renderedDigest && sha256(renderFragment(text, bindings).text) !== fragment.renderedDigest) {
+      errors.push(`${fragment.id} renders differently with the current bindings`);
+    }
+  }
   for (const fragment of manifest.fragments) {
     const entry = registry.fragments.find((candidate) => candidate.id === fragment.id);
     if (!entry) errors.push(`${fragment.id} no longer exists`);
