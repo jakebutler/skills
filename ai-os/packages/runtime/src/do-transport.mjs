@@ -60,7 +60,8 @@ function normalizeUsage(usage) {
   };
 }
 
-const REQUEST_FEATURES = /\b(?:response_format|json_schema|tools?|tool_choice|stream|stream_options|max_completion_tokens|parameters?|fields?|arguments?)\b/i;
+const REQUEST_FEATURES =
+  /\b(?:response_format|json_schema|json mode|structured[_ ]outputs?|tools?|tool_calls?|tool[_ ]calling|tool_choice|function[_ ]calling|stream(?:ing)?|stream_options|max_completion_tokens|reasoning(?:_effort)?|parameters?|fields?|arguments?)\b/i;
 
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {

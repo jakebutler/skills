@@ -42,6 +42,7 @@ export const DEFAULT_SCENARIOS = {
   }),
   "fake-crlf-stream": () => ({ sse: [`data: ${JSON.stringify(delta("kimi-k3", "hi"))}\r\n\r\n`, `data: ${JSON.stringify(delta("kimi-k3", null, "stop"))}\r\n\r\n`, "data: [DONE]\r\n\r\n"] }),
   "fake-crlf-split": () => ({ sse: [`data: ${JSON.stringify(delta("kimi-k3", "hi"))}\r`, `\n\r\ndata: ${JSON.stringify(delta("kimi-k3", null, "stop"))}\r\n\r`, "\ndata: [DONE]\r\n\r\n"] }),
+  "fake-no-streaming": () => ({ status: 400, raw: '{"error":"model does not support streaming"}' }),
   "fake-404-upstream": () => ({ status: 404, raw: '{"error":"upstream model not found"}' }),
   "fake-huge": () => ({ raw: JSON.stringify(completion("glm-5.3", "x".repeat(200_000))) }),
   "fake-unsupported-format": () => ({ status: 400, raw: '{"error":"response_format json_schema is not supported for this model"}' }),
