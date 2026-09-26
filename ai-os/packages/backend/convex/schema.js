@@ -153,7 +153,9 @@ export default defineSchema({
     destinationKey: v.string(),
     state: v.string(),
     at: v.number(),
-  }).index("by_destination_state", ["destinationKey", "state"]),
+  })
+    .index("by_destination_state", ["destinationKey", "state"])
+    .index("by_promotion", ["promotionId"]),
   idempotency: defineTable({
     table: v.literal("idempotency"),
     subject: v.string(),

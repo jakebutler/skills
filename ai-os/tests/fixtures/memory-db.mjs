@@ -26,6 +26,9 @@ export function createMemoryDb() {
       if (!row) throw new Error(`patch of missing ${id}`);
       table.set(id, structuredClone({ ...row, ...fields }));
     },
+    async delete(id) {
+      if (!rows(tableOf(id)).delete(id)) throw new Error(`delete of missing ${id}`);
+    },
     query(table) {
       const conditions = [];
       const lowerBounds = [];

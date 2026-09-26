@@ -122,6 +122,11 @@ export const expireLeases = internalMutation({
   args: { taskIds: v.array(v.string()) },
   handler: guarded((ctx, args, _principal, now) => core.expireLeases(ctx.db, { ...args, now })),
 });
+export const migratePromotionTargets = internalMutation({
+  args: { cursor: v.optional(v.union(v.null(), v.string())), limit: v.optional(v.number()) },
+  handler: guarded((ctx, args, _principal, now) => core.migratePromotionTargets(ctx.db, { ...args, now })),
+});
+
 export const migrateScopeKeys = internalMutation({
   args: { table: v.string(), cursor: v.optional(v.union(v.null(), v.string())), limit: v.optional(v.number()), maxBytes: v.optional(v.number()) },
   handler: guarded((ctx, args, _principal, now) => core.migrateScopeKeys(ctx.db, { ...args, now })),

@@ -511,9 +511,11 @@ function structurallyGrounded(evidence) {
   const sources = Array.isArray(evidence?.sources) ? evidence.sources : [];
   const checks = Array.isArray(evidence?.checks) ? evidence.checks : [];
   const sourceOk = sources.some((source) => typeof source?.path === "string" && /^[0-9a-f]{64}$/.test(source?.fileHash ?? "") && typeof source?.quote === "string" && source.quote.trim());
-  const checkOk = checks.some((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && /^[0-9a-f]{40}$/.test(check?.headTree ?? ""));
-  const failing = checks.some((check) => check?.exitCode !== 0);
-  return sourceOk && checkOk && !failing;
+  const qualifying = new Set(checks.filter((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && /^[0-9a-f]{40}$/.test(check?.headTree ?? "")).map((check) => check.headTree));
+  // Like the runtime's grounding: a failure on an older tree is history; one on a
+  // qualifying tree (or on no named tree) disqualifies.
+  const failing = checks.some((check) => check?.exitCode !== 0 && (!/^[0-9a-f]{40}$/.test(check?.headTree ?? "") || qualifying.has(check.headTree)));
+  return sourceOk && qualifying.size > 0 && !failing;
 }
 
 async function currentLesson(db, scopeKeyValue, identity) {
@@ -538,7 +540,9 @@ export async function captureLesson(db, principal, { scope, identity, status, co
     const existing = await currentLesson(db, key, identity);
     // A true duplicate has the same content, status and evidence; newer evidence for
     // unchanged guidance is a new version, not a duplicate.
-    if (existing && existing.contentHash === contentHash && existing.status === status && existing.evidenceHash === evidenceHash) {
+    // Rows captured before evidenceHash existed are compared by their stored evidence.
+    const existingEvidenceHash = existing ? (existing.evidenceHash ?? stableHash(existing.evidence ?? null)) : null;
+    if (existing && existing.contentHash === contentHash && existing.status === status && existingEvidenceHash === evidenceHash) {
       return { lessonId: existing._id, version: existing.version, status, outcome: "duplicate" };
     }
     const record = { table: "lessons", scope, scopeKey: key, identity, status, content, evidence, applicability, evidenceAt, contentHash, evidenceHash, capturedBy: principal.subject, capturedAt: now };
@@ -552,6 +556,26 @@ export async function captureLesson(db, principal, { scope, identity, status, co
     if (existing) await db.patch(existing._id, { current: false, supersededBy: lessonId });
     return { lessonId, version, status, outcome: existing ? "superseded-previous" : "created" };
   });
+}
+
+// Backfill for approvals made before promotionTargets existed. Run to completion
+// (paginated, idempotent) before serving lessons from this deployment version.
+export async function migratePromotionTargets(db, { cursor = null, limit = 100, now }) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new StateError("invalid-request", "limit must be 1..500");
+  const page = await db.query("promotions").paginate({ numItems: limit, cursor });
+  let created = 0;
+  for (const promotion of page.page) {
+    if (promotion.state !== "approved") continue;
+    const existing = new Set(
+      (await db.query("promotionTargets").withIndex("by_promotion", (q) => q.eq("promotionId", promotion._id)).collect()).map((target) => target.destinationKey),
+    );
+    for (const destinationKey of promotion.destinationKeys) {
+      if (existing.has(destinationKey)) continue;
+      await db.insert("promotionTargets", { table: "promotionTargets", promotionId: promotion._id, destinationKey, state: "approved", at: promotion.approvedAt ?? now });
+      created += 1;
+    }
+  }
+  return { created, processed: page.page.length, done: page.isDone, nextCursor: page.continueCursor };
 }
 
 // Destination-indexed: reads grow with this scope's approvals, not the whole service.

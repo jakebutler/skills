@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   approvePromotion,
+  migratePromotionTargets,
   captureLesson,
   createTask,
   exportTask,
@@ -158,8 +159,43 @@ const shared = await run((tx) => lessonsFor(tx, frontCoordinator, { scope: front
 assert.equal(shared.length, 1);
 assert.equal(shared[0].version, 3);
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: otherTrial })), [], "only the approved destination");
+// Approvals made before promotionTargets existed are backfilled, idempotently.
+const legacyTargets = await run(async (tx) => {
+  const targets = await tx.query("promotionTargets").withIndex("by_promotion", (q) => q.eq("promotionId", promotionId)).collect();
+  for (const target of targets) await tx.delete(target._id);
+  return targets.length;
+});
+assert.equal(legacyTargets, 1);
+assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend })), [], "without targets the approval is invisible");
+const backfill = async () => {
+  let cursor = null;
+  let created = 0;
+  for (;;) {
+    const page = await run((tx) => migratePromotionTargets(tx, { cursor, limit: 1, now }));
+    created += page.created;
+    if (page.done) return created;
+    cursor = page.nextCursor;
+  }
+};
+assert.equal(await backfill(), 1);
+assert.equal(await backfill(), 0, "re-running the backfill creates nothing");
+assert.equal((await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend }))).length, 1);
+await assert.rejects(() => run((tx) => migratePromotionTargets(tx, { limit: 0, now })), code(/invalid-request/));
+
 await capture({ idempotencyKey: "cap-5", content: { ...content, guidance: "Materially different slug rule." }, evidenceAt: 300 });
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend })), [], "a revised lesson does not inherit approval");
+
+// A failure on an older tree is history, as in the runtime's grounding; one on the
+// qualifying tree disqualifies.
+const olderFailure = { ...check, exitCode: 1, tests: 4, headTree: "a".repeat(40) };
+const historical = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-historical-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderFailure, check] }, applicability: { paths: ["src/y.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hist", now }));
+assert.equal(historical.status, "verified");
+const sameTreeFailure = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-same-tree-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [{ ...check, exitCode: 1 }, check] }, applicability: { paths: ["src/z.ts"] }, evidenceAt: 100, idempotencyKey: "cap-same", now }));
+assert.equal(sameTreeFailure.status, "unverified");
+// A row captured before evidenceHash existed is still recognized as a duplicate.
+await run((tx) => tx.patch(historical.lessonId, { evidenceHash: undefined }));
+const legacyReplay = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-historical-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderFailure, check] }, applicability: { paths: ["src/y.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hist-2", now }));
+assert.equal(legacyReplay.outcome, "duplicate");
 
 // Task exports (handoff bundles) carry no lesson records, so a restore elsewhere
 // cannot move unapproved lessons across scopes.
