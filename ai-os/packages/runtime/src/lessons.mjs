@@ -46,7 +46,9 @@ export function groundLesson(candidate, { repoRoot, currentTree }) {
   if (checks.some((check) => check.exitCode !== 0 && check.headTree === currentTree)) reasons.push("a relevant check fails on the current tree");
   // A universal claim needs more than one narrow check behind it.
   if (UNIVERSAL.test(candidate.guidance ?? "") && passing.length < 2) reasons.push("universal claim supported by a single narrow check");
-  return reasons.length ? { kind: "unverified", reasons } : { kind: "verified", reasons: [] };
+  // Persist `evidence`: it names the tree this verdict was grounded against, which the
+  // service needs to tell current failures from historical ones.
+  return reasons.length ? { kind: "unverified", reasons } : { kind: "verified", reasons: [], evidence: { ...candidate.evidence, groundedTree: currentTree } };
 }
 
 // New learning inference needs an active session and a reserved budget; persisting

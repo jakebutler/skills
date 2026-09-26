@@ -505,17 +505,19 @@ function stableJson(value) {
 }
 
 // Structural grounding at the persistence boundary: a "verified" lesson must carry a
-// quoted, hashed source and a passing check with collected tests on a named tree.
+// quoted, hashed source and a passing check with collected tests on the tree it was
+// grounded against (evidence.groundedTree, recorded by groundLesson). Any failure on
+// that tree, or on an unnamed tree, disqualifies; failures on older trees are history.
 // Anything less is stored as unverified, whatever the caller claims.
 function structurallyGrounded(evidence) {
   const sources = Array.isArray(evidence?.sources) ? evidence.sources : [];
   const checks = Array.isArray(evidence?.checks) ? evidence.checks : [];
   const sourceOk = sources.some((source) => typeof source?.path === "string" && /^[0-9a-f]{64}$/.test(source?.fileHash ?? "") && typeof source?.quote === "string" && source.quote.trim());
-  const qualifying = new Set(checks.filter((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && /^[0-9a-f]{40}$/.test(check?.headTree ?? "")).map((check) => check.headTree));
-  // Like the runtime's grounding: a failure on an older tree is history; one on a
-  // qualifying tree (or on no named tree) disqualifies.
-  const failing = checks.some((check) => check?.exitCode !== 0 && (!/^[0-9a-f]{40}$/.test(check?.headTree ?? "") || qualifying.has(check.headTree)));
-  return sourceOk && qualifying.size > 0 && !failing;
+  const tree = evidence?.groundedTree;
+  if (!/^[0-9a-f]{40}$/.test(tree ?? "")) return false;
+  const passing = checks.some((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && check?.headTree === tree);
+  const failing = checks.some((check) => check?.exitCode !== 0 && (check?.headTree === tree || !/^[0-9a-f]{40}$/.test(check?.headTree ?? "")));
+  return sourceOk && passing && !failing;
 }
 
 async function currentLesson(db, scopeKeyValue, identity) {
@@ -560,8 +562,9 @@ export async function captureLesson(db, principal, { scope, identity, status, co
 
 // Backfill for approvals made before promotionTargets existed. Run to completion
 // (paginated, idempotent) before serving lessons from this deployment version.
-export async function migratePromotionTargets(db, { cursor = null, limit = 100, now }) {
+export async function migratePromotionTargets(db, { cursor = null, limit = 100, maxWrites = 1000, now }) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new StateError("invalid-request", "limit must be 1..500");
+  if (!Number.isInteger(maxWrites) || maxWrites < 1 || maxWrites > 4000) throw new StateError("invalid-request", "maxWrites must be 1..4000");
   const page = await db.query("promotions").paginate({ numItems: limit, cursor });
   let created = 0;
   for (const promotion of page.page) {
@@ -571,7 +574,13 @@ export async function migratePromotionTargets(db, { cursor = null, limit = 100, 
     );
     for (const destinationKey of promotion.destinationKeys) {
       if (existing.has(destinationKey)) continue;
+      if (created >= maxWrites) {
+        // Write budget spent mid-page: resume this same page. Existing targets are
+        // skipped, so each call makes progress and the page eventually completes.
+        return { created, processed: page.page.length, done: false, nextCursor: cursor };
+      }
       await db.insert("promotionTargets", { table: "promotionTargets", promotionId: promotion._id, destinationKey, state: "approved", at: promotion.approvedAt ?? now });
+      existing.add(destinationKey);
       created += 1;
     }
   }

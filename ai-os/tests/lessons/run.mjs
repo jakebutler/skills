@@ -53,11 +53,12 @@ const candidate = {
   applicability: { paths: ["src/articles.ts"], conditions: ["SQLite UNIQUE slug column"] },
   limits: "Not validated for non-ASCII titles.",
   counterexamples: [],
-  evidence: { sources: [source], checks: [check] },
+  evidence: { sources: [source], checks: [check], groundedTree: tree },
 };
 
 // MEM-17: confidence is not verification; weak or failing evidence stays unverified.
 assert.equal(groundLesson(candidate, { repoRoot: repo, currentTree: tree }).kind, "verified");
+assert.equal(groundLesson(candidate, { repoRoot: repo, currentTree: tree }).evidence.groundedTree, tree, "the verdict names its tree for persistence");
 for (const [label, variant] of [
   ["no evidence", { ...candidate, evidence: { sources: [], checks: [] }, confidence: 0.99 }],
   ["failing check", { ...candidate, evidence: { sources: [source], checks: [{ ...check, exitCode: 1 }] } }],
@@ -181,6 +182,23 @@ assert.equal(await backfill(), 1);
 assert.equal(await backfill(), 0, "re-running the backfill creates nothing");
 assert.equal((await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend }))).length, 1);
 await assert.rejects(() => run((tx) => migratePromotionTargets(tx, { limit: 0, now })), code(/invalid-request/));
+await assert.rejects(() => run((tx) => migratePromotionTargets(tx, { maxWrites: 0, now })), code(/invalid-request/));
+// A legacy approval with repeated and many destinations: bounded writes per call,
+// resumable mid-promotion, one target per distinct destination.
+const manyKeys = ["d1", "d1", "d2", "d3", "d4", "d5"].map((suffix) => `project:${suffix}`);
+const legacyPromotion = await run((tx) => tx.insert("promotions", { table: "promotions", scopeKey: "project:lab-backend", lessonId: corrected.lessonId, version: 1, contentHash: "h", destinationKeys: manyKeys, state: "approved", approvedAt: now, at: now }));
+let calls = 0;
+let cursor = null;
+for (;;) {
+  calls += 1;
+  const page = await run((tx) => migratePromotionTargets(tx, { cursor, limit: 500, maxWrites: 2, now }));
+  assert.ok(page.created <= 2, "writes per call are bounded");
+  if (page.done) break;
+  cursor = page.nextCursor;
+}
+const legacyTargetKeys = await run(async (tx) => (await tx.query("promotionTargets").withIndex("by_promotion", (q) => q.eq("promotionId", legacyPromotion)).collect()).map((target) => target.destinationKey));
+assert.deepEqual(legacyTargetKeys.sort(), ["project:d1", "project:d2", "project:d3", "project:d4", "project:d5"]);
+assert.ok(calls >= 3);
 
 await capture({ idempotencyKey: "cap-5", content: { ...content, guidance: "Materially different slug rule." }, evidenceAt: 300 });
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend })), [], "a revised lesson does not inherit approval");
@@ -192,6 +210,14 @@ const historical = await run((tx) => captureLesson(tx, coordinator, { scope: bac
 assert.equal(historical.status, "verified");
 const sameTreeFailure = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-same-tree-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [{ ...check, exitCode: 1 }, check] }, applicability: { paths: ["src/z.ts"] }, evidenceAt: 100, idempotencyKey: "cap-same", now }));
 assert.equal(sameTreeFailure.status, "unverified");
+// A pass on an older tree cannot hide a failure on the grounded tree.
+const olderPass = { ...check, headTree: "a".repeat(40) };
+const currentFailure = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-current-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderPass, { ...check, exitCode: 1 }] }, applicability: { paths: ["src/w.ts"] }, evidenceAt: 100, idempotencyKey: "cap-cur", now }));
+assert.equal(currentFailure.status, "unverified");
+// Without a grounded tree the service cannot tell current from historical: unverified.
+const { groundedTree: _omit, ...treeless } = candidate.evidence;
+const noTree = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-no-tree", status: "verified", content: { guidance: "g" }, evidence: treeless, applicability: { paths: ["src/v.ts"] }, evidenceAt: 100, idempotencyKey: "cap-notree", now }));
+assert.equal(noTree.status, "unverified");
 // A row captured before evidenceHash existed is still recognized as a duplicate.
 await run((tx) => tx.patch(historical.lessonId, { evidenceHash: undefined }));
 const legacyReplay = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-historical-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderFailure, check] }, applicability: { paths: ["src/y.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hist-2", now }));

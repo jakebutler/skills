@@ -123,7 +123,7 @@ export const expireLeases = internalMutation({
   handler: guarded((ctx, args, _principal, now) => core.expireLeases(ctx.db, { ...args, now })),
 });
 export const migratePromotionTargets = internalMutation({
-  args: { cursor: v.optional(v.union(v.null(), v.string())), limit: v.optional(v.number()) },
+  args: { cursor: v.optional(v.union(v.null(), v.string())), limit: v.optional(v.number()), maxWrites: v.optional(v.number()) },
   handler: guarded((ctx, args, _principal, now) => core.migratePromotionTargets(ctx.db, { ...args, now })),
 });
 

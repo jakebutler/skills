@@ -96,7 +96,7 @@ describe("shared state on the Convex runtime mock", () => {
     const { t, coord, other } = await setup();
     await t.mutation("state:grantScope", { subject: token("owner"), scope: { projectId: "__ai-os-owner__" }, roles: ["owner"] });
     const owner = t.withIdentity({ subject: "owner", issuer: "https://issuer.example", tokenIdentifier: token("owner") });
-    const evidence = { sources: [{ path: "src/a.ts", fileHash: "f".repeat(64), quote: "retry" }], checks: [{ command: "npm test", exitCode: 0, tests: 3, headTree: "e".repeat(40) }] };
+    const evidence = { sources: [{ path: "src/a.ts", fileHash: "f".repeat(64), quote: "retry" }], checks: [{ command: "npm test", exitCode: 0, tests: 3, headTree: "e".repeat(40) }], groundedTree: "e".repeat(40) };
     const ungrounded = await coord.mutation("state:captureLesson", { scope: scopeA, identity: "lesson-ungrounded", status: "verified", content: { guidance: "x" }, evidence: { checks: [] }, applicability: { paths: ["src/b.ts"] }, evidenceAt: 1, idempotencyKey: "l0" });
     expect(ungrounded.status).toBe("unverified");
     const captured = await coord.mutation("state:captureLesson", { scope: scopeA, identity: "lesson-slug-rule", status: "verified", content: { guidance: "retry slugs" }, evidence, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "l1" });
