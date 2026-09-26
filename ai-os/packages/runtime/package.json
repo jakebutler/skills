@@ -1,0 +1,24 @@
+{
+  "name": "@corvo/ai-os-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "AI OS runtime: coordination policy, adapters, dispatch and shared-state client. Engineering tooling, never a product dependency.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ai-os": "bin/ai-os.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./*": "./src/*.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "build-identity.json",
+    "README.md"
+  ]
+}

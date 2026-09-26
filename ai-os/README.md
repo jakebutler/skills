@@ -18,6 +18,19 @@ principal-engineer/architect escalation. Composer is an optional bounded fronten
 route when delegation is faster than direct work.
 FreshProof and Lower dB are first, followed by corvo-labs-dot-com.
 
+## Packages
+
+Two package boundaries live under `packages/` (R02):
+
+- `packages/runtime/` (`@corvo/ai-os-runtime`): new runtime code: coordination policy,
+  adapters, dispatch and the shared-state client. It builds a local, pinned artifact with
+  `node scripts/pack-runtime.mjs --out <dir>`; projects bind it in `.ai/ai-os.json`.
+- `packages/backend/` (`@corvo/ai-os-backend`): the dedicated Convex service source and
+  its versioned client/backend `contract.json`.
+
+The existing proof-harness, learning and routing tooling in `scripts/` is consumed in
+place; it is not duplicated into the packages. Neither package is published.
+
 The human routing guide now has a machine-readable source of truth:
 `routing/task-routes.json`, backed by dated evidence in `routing/model-evidence.json`.
 The resolver promotes genuinely High-risk work to the Codex backbone, refuses silent

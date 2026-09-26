@@ -1,0 +1,18 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export * from "./binding.mjs";
+export * from "./protocol.mjs";
+
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+export function packageInfo() {
+  return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+}
+
+// Present only in a packed artifact; a source checkout has no build identity.
+export function buildIdentity() {
+  const identityPath = path.join(packageRoot, "build-identity.json");
+  return fs.existsSync(identityPath) ? JSON.parse(fs.readFileSync(identityPath, "utf8")) : null;
+}

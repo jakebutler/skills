@@ -1,0 +1,11 @@
+{
+  "name": "@corvo/ai-os-backend",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "Dedicated AI OS Convex backend source: shared task, attempt, lease and memory state. Deployed independently of every product.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}
