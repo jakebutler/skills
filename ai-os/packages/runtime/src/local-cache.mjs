@@ -15,42 +15,49 @@ export class OfflineRefusal extends Error {
   }
 }
 
-export function openLocalCache(file) {
+// writer: the principal ({ subject, role }) this handle queues and replays for. Each
+// queued write is stamped with it, and replay only sends that principal's writes, so a
+// token change on the host cannot send A's queued write as B.
+export function openLocalCache(file, { writer = null } = {}) {
+  const writerKey = writer?.subject && writer?.role ? `${writer.role}:${writer.subject}` : null;
   const db = new DatabaseSync(file);
   db.exec(`
     CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
-    CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);
   `);
 
   function enqueue(operation, args, { now = Date.now() } = {}) {
     // Ownership (create/assign/claim/enter) and non-idempotent writes never queue.
     if (!OUTBOX_OPERATIONS.includes(operation)) throw new OfflineRefusal(operation);
+    if (!writerKey) throw new Error("open the cache with a writer principal to queue writes");
     const key = args.idempotencyKey;
     if (!key) throw new Error(`${operation} needs an idempotency key to be replay-safe`);
     const existing = db.prepare("SELECT * FROM outbox WHERE idempotency_key = ?").get(key);
     if (existing) {
-      if (existing.operation !== operation || existing.args !== JSON.stringify(args)) throw new Error(`idempotency key ${key} already queued with different content`);
+      if (existing.principal !== writerKey || existing.operation !== operation || existing.args !== JSON.stringify(args)) throw new Error(`idempotency key ${key} already queued with different content`);
       return { queued: false, seq: existing.seq };
     }
-    const info = db.prepare("INSERT INTO outbox (idempotency_key, operation, args, state, created_at) VALUES (?, ?, ?, 'pending', ?)").run(key, operation, JSON.stringify(args), now);
+    const info = db.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)").run(key, writerKey, operation, JSON.stringify(args), now);
     return { queued: true, seq: Number(info.lastInsertRowid) };
   }
 
   // Replay in order. Accepted once (idempotency makes repeats safe); a conflict stops
   // replay for re-read; unknown outcomes stay pending for the next attempt.
+  // client must be authenticated as this handle's writer principal.
   async function replay(client) {
-    for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending'").all().map((row) => row.operation))) {
+    if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
+    for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending' AND principal = ?").all(writerKey).map((row) => row.operation))) {
       if (typeof client[operation] !== "function") throw new Error(`replay client cannot ${operation}; nothing was replayed`);
     }
     const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
     // An unresolved conflict blocks everything queued after it until it is resolved.
-    const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' ORDER BY seq").all();
+    const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' AND principal = ? ORDER BY seq").all(writerKey);
     if (open.length) {
       summary.conflicts = open.map((item) => ({ seq: item.seq, operation: item.operation, code: item.error.split(":")[0] }));
-      summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending'").get().n;
+      summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = ?").get(writerKey).n;
       return summary;
     }
-    for (const item of db.prepare("SELECT * FROM outbox WHERE state = 'pending' ORDER BY seq").all()) {
+    for (const item of db.prepare("SELECT * FROM outbox WHERE state = 'pending' AND principal = ? ORDER BY seq").all(writerKey)) {
       try {
         const result = await client[item.operation](JSON.parse(item.args));
         // Newer shared evidence won while this lesson was queued: it was kept only as
@@ -74,7 +81,7 @@ export function openLocalCache(file) {
         break;
       }
     }
-    summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending'").get().n;
+    summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = ?").get(writerKey).n;
     return summary;
   }
 
@@ -109,10 +116,10 @@ export function openLocalCache(file) {
     // After re-reading shared state, the owner either drops the conflicting write or retries it.
     resolveConflict: (seq, action) => {
       if (!["drop", "retry"].includes(action)) throw new Error("resolve with drop or retry");
-      const changed = db.prepare("UPDATE outbox SET state = ?, error = NULL WHERE seq = ? AND state = 'conflict'").run(action === "drop" ? "dropped" : "pending", seq).changes;
+      const changed = db.prepare("UPDATE outbox SET state = ?, error = NULL WHERE seq = ? AND state = 'conflict' AND principal = ?").run(action === "drop" ? "dropped" : "pending", seq, writerKey).changes;
       if (!changed) throw new Error(`outbox item ${seq} is not in conflict`);
     },
-    outbox: () => db.prepare("SELECT seq, idempotency_key, operation, state, error FROM outbox ORDER BY seq").all(),
+    outbox: () => db.prepare("SELECT seq, idempotency_key, principal, operation, state, error FROM outbox ORDER BY seq").all(),
     purgeScope: (scopeKey) => db.prepare("DELETE FROM reads WHERE scope_key = ?").run(scopeKey),
     close: () => db.close(),
   };

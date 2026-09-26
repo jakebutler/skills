@@ -14,6 +14,9 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
   const { task, records } = bundle;
   const checkpoints = records.artifacts.filter((artifact) => artifact.kind === "checkpoint" && artifact.inline).sort((a, b) => a.at - b.at);
   const latest = checkpoints.length ? JSON.parse(checkpoints.at(-1).inline) : null;
+  // Shared state that moved after the checkpoint (repair, reconcile, finalize) may
+  // have resolved its blockers: keep them as history for re-verification, not as blockers.
+  const checkpointSuperseded = Boolean(latest) && (task.updatedAt ?? 0) > checkpoints.at(-1).at;
   const findings = [];
   let currentHead = null;
   if (repoRoot && latest?.source?.headCommit) {
@@ -56,8 +59,9 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
     checks: latest?.checks ?? [],
     usage: latest?.usage ?? null,
     uncertainEffects: [...(latest?.uncertainEffects ?? []), ...uncertainAttempts.map((id) => ({ attempt: id }))],
-    blockers: [...(latest?.blockers ?? []), ...findings, ...missingArtifacts.map((artifact) => `artifact ${artifact.kind} ${artifact.uri} is missing`)],
+    blockers: [...(checkpointSuperseded ? [] : (latest?.blockers ?? [])), ...findings, ...missingArtifacts.map((artifact) => `artifact ${artifact.kind} ${artifact.uri} is missing`)],
     missingArtifacts,
+    checkpointBlockersToRecheck: checkpointSuperseded ? (latest?.blockers ?? []) : [],
     sourceDrift,
     // The live task's action reflects repairs and reconciliations after the checkpoint.
     nextAction: task.nextAction ?? latest?.nextAction ?? "inspect task state",

@@ -17,7 +17,7 @@ const failure = (code) => Object.assign(new Error(code), { code });
 try {
   // --- Outbox: ownership never queues; replay is ordered, once, and conflict-aware.
   {
-    const cache = openLocalCache(path.join(dir, "outbox.db"));
+    const cache = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "worker@machine-1", role: "worker" } });
     assert.deepEqual([...OUTBOX_OPERATIONS], ["finalizeAttempt", "captureLesson"]);
     // An outage cannot produce a locally self-authorized worker: claims and entries refuse.
     for (const operation of ["createTask", "assignTask", "claimTask", "markEntered", "reopenForRepair", "recordReview", "recordArtifact"]) {
@@ -63,6 +63,13 @@ try {
     assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(cache.outbox().map((item) => item.state), ["accepted", "dropped", "accepted"]);
     assert.equal(cache.outbox().length, 3);
+    // A handle for another principal on the same host never sends this worker's writes.
+    const other = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "coord@machine-1", role: "coordinator" } });
+    assert.deepEqual(await other.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
+    assert.throws(() => other.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" }), /different content/, "an idempotency key cannot be taken over by another principal");
+    assert.throws(() => other.resolveConflict(2, "retry"), /not in conflict/);
+    other.close();
+    assert.throws(() => openLocalCache(path.join(dir, "anon.db")).enqueue("captureLesson", { idempotencyKey: "a" }), /writer principal/);
     // A client that cannot perform a queued operation replays nothing.
     cache.enqueue("captureLesson", { identity: "lesson-z", idempotencyKey: "l3" });
     await assert.rejects(cache.replay({ finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
@@ -106,7 +113,7 @@ try {
         return result;
       },
     };
-    const cache = openLocalCache(path.join(dir, "real.db"));
+    const cache = openLocalCache(path.join(dir, "real.db"), { writer: { subject: "worker@machine-1", role: "worker" } });
     cache.enqueue("finalizeAttempt", { attemptId: claim.attemptId, generation: claim.generation, outcome: "succeeded", result: { status: "ok" }, idempotencyKey: "fin-1" });
     assert.equal((await cache.replay(client)).pending, 1, "an unknown outcome stays pending");
     assert.equal((await cache.replay(client)).accepted, 1);
@@ -129,7 +136,7 @@ try {
     const service = await startFakeConvex({ tokens: { c: "coord", w: "worker" }, grants: [{ subject: "coord", scope, roles: ["coordinator"] }, { subject: "worker", scope, roles: ["worker"] }], environment: "lab" });
     try {
       const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => "c", workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true });
-      const cache = openLocalCache(path.join(dir, "adapter.db"));
+      const cache = openLocalCache(path.join(dir, "adapter.db"), { writer: { subject: "coord", role: "coordinator" } });
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
       assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
       assert.deepEqual(await state.lessonsFor({ scope }), [], "an unverified note is stored but not retrieved");
@@ -253,6 +260,13 @@ try {
     const rereserved = reconstructResume({ bundle: await mutate((tx) => core.exportTask(tx, coordinator, taskId)) });
     assert.equal(rereserved.reservedReviewerFamily, "deepseek");
     assert.match(renderTaskView(rereserved), /Reserved reviewer family: deepseek/);
+    // A checkpoint's own blockers become re-check items once shared state moved past it.
+    const blockedCheckpoint = { ...bundle, records: { ...bundle.records, artifacts: bundle.records.artifacts.map((item) => item.kind === "checkpoint" ? { ...item, inline: JSON.stringify({ ...JSON.parse(item.inline), blockers: ["review found 2 issues"], uncertainEffects: [] }) } : item) } };
+    const lastCheckpointAt = Math.max(...blockedCheckpoint.records.artifacts.filter((item) => item.kind === "checkpoint").map((item) => item.at));
+    assert.deepEqual(reconstructResume({ bundle: { ...blockedCheckpoint, task: { ...bundle.task, updatedAt: lastCheckpointAt - 1 } }, artifactAvailable: () => true }).blockers, ["review found 2 issues"]);
+    const moved = reconstructResume({ bundle: { ...blockedCheckpoint, task: { ...bundle.task, updatedAt: lastCheckpointAt + 1 } }, artifactAvailable: () => true });
+    assert.deepEqual(moved.blockers, []);
+    assert.deepEqual(moved.checkpointBlockersToRecheck, ["review found 2 issues"]);
     // Uncertain attempts block, including after a restore that kept them in previousState.
     const uncertainBundle = { ...bundle, records: { ...bundle.records, attempts: [{ _id: "attempts:9", generation: 2, state: "restored", previousState: "entered-unknown" }, { _id: "attempts:10", generation: 3, state: "uncertain" }] } };
     const uncertain = reconstructResume({ bundle: uncertainBundle }).blockers.filter((blocker) => /uncertain attempt/.test(blocker));
