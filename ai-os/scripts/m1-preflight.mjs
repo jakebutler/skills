@@ -66,18 +66,22 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
     add("spend-envelope", "missing", "AI_OS_ENVELOPE: no owner-approved DO envelope file");
   } else {
     let envelope = null;
+    let problem = null;
     try {
       envelope = JSON.parse(fs.readFileSync(envelopePath, "utf8"));
+      // Valid JSON such as null, false or [] is not an envelope.
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) problem = "envelope file does not contain an envelope object";
     } catch (error) {
-      envelope = null;
-      add("spend-envelope", "failed", `unreadable envelope: ${error.message}`);
+      problem = `unreadable envelope: ${error.message}`;
     }
-    if (envelope) {
-    const errors = validateEnvelope(envelope);
-    if (envelope.funding !== "downstream-do") errors.push("funding must be downstream-do for participant work");
-    if (!envelope.approvedBy || !envelope.approvedAt) errors.push("envelope needs approvedBy and approvedAt (owner authorization)");
-    if (Date.now() >= envelope.expiresAt) errors.push("envelope expired");
-    add("spend-envelope", errors.length ? "failed" : "ok", errors.length ? errors.join("; ") : `${envelope.id}: ${envelope.limits.calls} calls, ${envelope.limits.credits} credits`);
+    if (problem) {
+      add("spend-envelope", "failed", problem);
+    } else {
+      const errors = validateEnvelope(envelope);
+      if (envelope.funding !== "downstream-do") errors.push("funding must be downstream-do for participant work");
+      if (!envelope.approvedBy || !envelope.approvedAt) errors.push("envelope needs approvedBy and approvedAt (owner authorization)");
+      if (Date.now() >= envelope.expiresAt) errors.push("envelope expired");
+      add("spend-envelope", errors.length ? "failed" : "ok", errors.length ? errors.join("; ") : `${envelope.id}: ${envelope.limits.calls} calls, ${envelope.limits.credits} credits`);
     }
   }
 
@@ -104,9 +108,12 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
         if (!record || record.evidence?.kind === "mock") problems.push(`${label} ${modelId ?? "?"} lacks a live lab qualification for role ${role} and this task context`);
       }
       // The required review must come from outside the author's and coordinator's families.
-      const authorFamilies = routes.author?.catalogEntry ? resolveFamily(routes.author.catalogEntry.modelId).families : [];
-      const excluded = new Set([...authorFamilies, routes.coordinatorFamily ?? "openai", "unknown"]);
-      const outside = (routes.reviewers ?? []).filter((item) => resolveFamily(item.catalogEntry?.modelId).families.every((family) => !excluded.has(family)));
+      // Use every recorded family (derived lineages included), never the model ID alone.
+      const familiesOf = (entry) => [...new Set([...(entry?.families ?? []), ...resolveFamily(entry?.modelId).families])];
+      const authorFamilies = routes.author?.catalogEntry ? familiesOf(routes.author.catalogEntry) : [];
+      // This preflight is for a Codex coordinator: openai is always excluded, whatever the routes file says.
+      const excluded = new Set([...authorFamilies, "openai", ...(routes.coordinatorFamily ? [routes.coordinatorFamily] : []), "unknown"]);
+      const outside = (routes.reviewers ?? []).filter((item) => familiesOf(item.catalogEntry).every((family) => !excluded.has(family)));
       if (!outside.length) problems.push("no reviewer outside the author and coordinator families");
       add("qualified-routes", problems.length ? "failed" : "ok", problems.join("; ") || "author and outside-family reviewers prequalified for this task context");
     } catch (error) {

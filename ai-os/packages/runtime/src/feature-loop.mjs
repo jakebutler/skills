@@ -72,7 +72,13 @@ export async function runFeatureLoop({
   async function supervised({ attemptId, role, route, qualification, estimate, kind = "initial", generation, work }) {
     // Refresh the authoritative task generation from shared state right before the
     // permit, so a task advanced elsewhere fences this call.
-    if (report.sharedTaskId) await state.getTask(report.sharedTaskId);
+    if (report.sharedTaskId) {
+      try {
+        await state.getTask(report.sharedTaskId);
+      } catch (error) {
+        return { denied: `${role} dispatch denied (task refresh failed: ${error.code ?? "error"}): ${error.message}` };
+      }
+    }
     let permit;
     try {
       permit = dispatcher.permit({ taskId: provenance.taskId, taskGeneration: generation, coordinatorEpoch: epoch(), role, route, qualification, estimate, kind });
@@ -144,7 +150,14 @@ export async function runFeatureLoop({
     });
     if (writer.denied) {
       // Nothing was launched: return the unentered shared attempt.
-      if (!enteredShared) await state.releaseAttempt({ attemptId: claim.attemptId, generation: claim.generation });
+      // Best effort: shared state may be the thing that failed; the lease then expires.
+      if (!enteredShared) {
+        try {
+          await state.releaseAttempt({ attemptId: claim.attemptId, generation: claim.generation });
+        } catch (error) {
+          report.warnings = [...(report.warnings ?? []), `attempt release failed: ${error.code ?? "error"}`];
+        }
+      }
       return finish(block(writer.denied));
     }
     const result = writer.value;

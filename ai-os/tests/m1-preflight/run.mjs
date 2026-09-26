@@ -60,6 +60,19 @@ try {
   assert.match(wrongRole.checks.find((check) => check.name === "qualified-routes").detail, /role review/);
   const sameFamily = await m1Preflight({ env: { ...baseEnv, AI_OS_ROUTES: write("same-family.json", { qualification, author: { catalogEntry: live(entry, "implement") }, reviewers: [{ catalogEntry: live(glmFlash, "review") }] }) }, run: tools() });
   assert.match(sameFamily.checks.find((check) => check.name === "qualified-routes").detail, /no reviewer outside/);
+  for (const value of [null, false, 0, []]) {
+    const notEnvelope = await m1Preflight({ env: { ...baseEnv, AI_OS_ENVELOPE: write("not-envelope.json", value) }, run: tools() });
+    assert.equal(statusOf(notEnvelope, "spend-envelope"), "failed", JSON.stringify(value));
+    assert.equal(notEnvelope.ready, false);
+  }
+  // A reviewer derived from the author's family is not outside it.
+  const [distill] = catalogFromListing({ data: [{ id: "kimi-k3-distill" }] }, { lineage: { "kimi-k3-distill": { derivedFrom: ["zai-glm"] } } });
+  const derived = await m1Preflight({ env: { ...baseEnv, AI_OS_ROUTES: write("derived.json", { qualification, author: { catalogEntry: live(entry, "implement") }, reviewers: [{ catalogEntry: live(distill, "review") }] }) }, run: tools() });
+  assert.match(derived.checks.find((check) => check.name === "qualified-routes").detail, /no reviewer outside/);
+  // The routes file cannot re-label the Codex coordinator to admit an OpenAI reviewer.
+  const [gpt] = catalogFromListing({ data: [{ id: "gpt-oss-120b" }] });
+  const relabeled = await m1Preflight({ env: { ...baseEnv, AI_OS_ROUTES: write("relabeled.json", { qualification, coordinatorFamily: "anthropic", author: { catalogEntry: live(entry, "implement") }, reviewers: [{ catalogEntry: live(gpt, "review") }] }) }, run: tools() });
+  assert.match(relabeled.checks.find((check) => check.name === "qualified-routes").detail, /no reviewer outside/);
   const malformed = await m1Preflight({ env: { ...baseEnv, AI_OS_CONVEX_URL: "not a url", AI_OS_ENVELOPE: write("bad-envelope.json", "{").replace(/$/, ""), AI_OS_ROUTES: (fs.writeFileSync(path.join(dir, "bad-routes.json"), "{"), path.join(dir, "bad-routes.json")) }, run: tools() });
   for (const name of ["convex-url", "qualified-routes"]) assert.equal(statusOf(malformed, name), "failed", name);
   const wrongEnv = await m1Preflight({ env: { ...baseEnv, AI_OS_CONVEX_ENVIRONMENT: "production" }, run: tools() });

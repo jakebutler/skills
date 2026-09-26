@@ -261,6 +261,26 @@ try {
     assert.equal(state.dump().attempts[0].state, "abandoned");
   }
 
+  // A failed task refresh right before the permit is a denied dispatch: the claim is
+  // released and a blocked checkpoint is still written.
+  {
+    const outage = Object.assign(new Error("shared state unreachable"), { code: "unavailable" });
+    const { run, state } = await setup({ stateOverrides: { getTask: async () => { throw outage; } } });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers[0], /implement dispatch denied \(task refresh failed: unavailable\)/);
+    assert.equal(report.checkpoint.stopReason, "blocked");
+    assert.equal(state.dump().attempts[0].state, "abandoned");
+  }
+  // If the release also fails, the loop still finishes with a warning.
+  {
+    const outage = Object.assign(new Error("down"), { code: "unavailable" });
+    const { run } = await setup({ stateOverrides: { getTask: async () => { throw outage; }, releaseAttempt: async () => { throw outage; } } });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.deepEqual(report.warnings, ["attempt release failed: unavailable"]);
+  }
+
   // A check that times out has no exit code; the checkpoint still records it.
   {
     const hangingCheck = buildWorkerPacket({ goal: packet.goal, permittedPaths: ["src/**"], focusedChecks: [{ command: ["node", "-e", "setTimeout(() => {}, 5000)"], timeoutMs: 200 }], limits: { wallMs: 20_000 } });
