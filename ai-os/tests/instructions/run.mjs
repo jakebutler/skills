@@ -135,6 +135,8 @@ try {
   fs.writeFileSync(path.join(temp, "AGENTS.md"), rootText);
   fs.mkdirSync(path.join(temp, ".ai"));
   fs.writeFileSync(path.join(temp, ".ai/ai-os.json"), JSON.stringify({ instructionBindings: bindings }));
+  const withRegistry = () =>
+    fs.writeFileSync(path.join(temp, ".ai/ai-os.json"), JSON.stringify({ instructionBindings: bindings, skillRegistry: { registry: path.join(workspace, "skills/registry.json"), root: path.resolve(workspace, "..") } }));
   const cli = path.join(workspace, "packages/runtime/bin/ai-os.mjs");
   const run = (args) => spawnSync(process.execPath, [cli, "instructions", ...args], { cwd: temp, encoding: "utf8" });
   const skillArgs = ["--skill-registry", path.join(workspace, "skills/registry.json"), "--skill-root", path.resolve(workspace, "..")];
@@ -143,9 +145,30 @@ try {
   assert.equal(ok.status, 0, ok.stdout.slice(-800));
   const cliManifest = JSON.parse(ok.stdout);
   assert.deepEqual(cliManifest.skills.map((skill) => skill.id).sort(), ["impeccable", "tdd"], "the CLI selects and digest-checks skills itself");
-  assert.equal(run(["--task", uiTask]).status, 1, "skill selection is required unless explicitly disabled");
+  assert.equal(run(["--task", uiTask]).status, 1, "skill selection is required unless configured or explicitly disabled");
+  // The documented startup form works once the project config names the registry.
+  withRegistry();
+  const documented = run(["--task", uiTask]);
+  assert.equal(documented.status, 0, documented.stdout.slice(-600));
+  assert.deepEqual(JSON.parse(documented.stdout).skills.map((skill) => skill.id).sort(), ["impeccable", "tdd"]);
+  // An explicitly requested skill that is not eligible is an error.
+  const rejectedRequest = run(["--task", JSON.stringify({ taskClass: "review", requestedSkills: ["codex-review"] })]);
+  assert.equal(rejectedRequest.status, 1);
+  assert.match(JSON.parse(rejectedRequest.stdout).errors.join(), /requested skill codex-review not loaded/);
   assert.equal(run(["--task", JSON.stringify({ taskClass: "migration" }), "--no-skills"]).status, 0);
   assert.equal(run(["--task", JSON.stringify({ taskClass: "implement", requestedSkills: ["gsd"] }), ...skillArgs]).status, 1, "removed skills are blockers");
+  // Disallowed imports are rejected without being read.
+  fs.writeFileSync(path.join(temp, "CLAUDE.md"), "@AGENTS.md\n@/dev/zero\n");
+  const devZero = run(["--task", "{}", "--no-skills"]);
+  assert.equal(devZero.status, 1);
+  assert.match(JSON.parse(devZero.stdout).errors.join(), /\/dev\/zero, which is not an allowed automatic import/);
+  // A Claude adapter that does not import the root does not hide an oversized root.
+  fs.writeFileSync(path.join(temp, "CLAUDE.md"), "# adapter only\n");
+  fs.writeFileSync(path.join(temp, "AGENTS.md"), `${rootText}${"x".repeat(20_000)}\n`);
+  const oversizedRoot = run(["--task", "{}", "--no-skills"]);
+  assert.equal(oversizedRoot.status, 1);
+  assert.match(JSON.parse(oversizedRoot.stdout).errors.join(), /automatic context is \d+ bytes/);
+  fs.writeFileSync(path.join(temp, "AGENTS.md"), rootText);
   // The adapter and its imports are measured against the auto-load budget.
   fs.writeFileSync(path.join(temp, "CLAUDE.md"), "@AGENTS.md\n@docs/manual.md\n");
   fs.mkdirSync(path.join(temp, "docs"));

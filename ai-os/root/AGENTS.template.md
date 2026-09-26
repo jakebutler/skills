@@ -29,7 +29,8 @@ task-specific rules are loaded as fragments and are just as binding.
 1. `pwd` and `git status` in the working tree you will edit.
 2. `ai-os binding verify` confirms the pinned AI OS runtime matches this project.
 3. `ai-os instructions --task '<task json>'` prints the instruction manifest: the
-   fragments and skills that apply to this task. Load every listed item.
+   fragments and skills that apply to this task. Load every listed item. The skill
+   registry and instance bindings come from `.ai/ai-os.json`.
 4. Unsupported host capabilities are reported as gaps, never presumed active.
 
 ## Non-negotiable authority
