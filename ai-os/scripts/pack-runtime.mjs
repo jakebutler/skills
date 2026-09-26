@@ -15,9 +15,11 @@ const git = (...args) => execFileSync("git", args, { cwd: workspace, encoding: "
 
 export function packRuntime({ outDir, allowDirty = false }) {
   const outRelative = path.relative(workspace, path.resolve(outDir));
-  const excludeOut = outRelative && !outRelative.startsWith("..") && !path.isAbsolute(outRelative)
-    ? [`:(exclude)${outRelative.split(path.sep).join("/")}`]
-    : [];
+  const outInside = outRelative !== "" && !outRelative.startsWith("..") && !path.isAbsolute(outRelative);
+  if (outRelative === "" || (outInside && git("ls-files", "--", outRelative).length > 0)) {
+    throw new Error("--out must be a dedicated artifact directory, not one containing tracked source");
+  }
+  const excludeOut = outInside ? [`:(exclude)${outRelative.split(path.sep).join("/")}`] : [];
   const dirty = git("status", "--porcelain", "--", ".", ...excludeOut).length > 0;
   if (dirty && !allowDirty) {
     throw new Error("workspace has uncommitted changes; commit first or pass --allow-dirty for a non-release build");

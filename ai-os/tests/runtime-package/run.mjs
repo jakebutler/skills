@@ -134,6 +134,11 @@ try {
   assert.equal(evidenceIsCurrent({}, {}), false);
   assert.equal(evidenceIsCurrent(evidence, {}), false);
 
+  // An output directory holding tracked source would hide source edits from the dirty check.
+  for (const sourceDir of [path.join(workspace, "packages/runtime"), workspace]) {
+    assert.throws(() => packRuntime({ outDir: sourceDir, allowDirty: true }), /dedicated artifact directory/);
+  }
+
   // Packing into an output directory inside the workspace does not make the next pack dirty.
   const insideOut = path.join(workspace, "tests/runtime-package", `.pack-out-${process.pid}`);
   try {
