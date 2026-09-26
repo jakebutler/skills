@@ -322,6 +322,7 @@
       },
       "digest": "sha256:7c4ee391eb8cc644615f4a263acea3a4ee5735dc2aba29e58bbe4ef48e80f1ee",
       "mentionedEffects": [
+        "install",
         "network",
         "deployment-read"
       ]
@@ -364,7 +365,7 @@
       "path": "skills/convex/convex-setup-auth",
       "entryFile": "SKILL.md",
       "status": "eligible",
-      "activation": "auto",
+      "activation": "on-request",
       "applicability": {
         "taskClasses": [
           "bootstrap"

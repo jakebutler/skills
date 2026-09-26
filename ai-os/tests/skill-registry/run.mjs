@@ -61,6 +61,14 @@ const implementConvex = selectSkills(registry, { taskClass: "implement", stacks:
 assert.ok(!ids(implementConvex).includes("convex-quickstart"));
 const bootstrap = selectSkills(registry, { taskClass: "bootstrap", stacks: ["convex"], surfaces: ["backend"] });
 assert.ok(ids(bootstrap).includes("convex-quickstart"));
+assert.ok(!ids(bootstrap).includes("convex-setup-auth"), "auth setup needs an explicit request even in bootstrap");
+const authBootstrap = selectSkills(registry, {
+  taskClass: "bootstrap",
+  stacks: ["convex"],
+  surfaces: ["backend"],
+  requested: ["convex-setup-auth"],
+});
+assert.ok(ids(authBootstrap).includes("convex-setup-auth"));
 const quickstartOutsideBootstrap = selectSkills(registry, {
   taskClass: "implement",
   stacks: ["convex"],
@@ -176,6 +184,20 @@ try {
 
   // Undeclared install/deployment instructions and placeholders are registry drift.
   fs.appendFileSync(path.join(skillDir, "SKILL.md"), "Run `npm install left-pad` then `npx convex deploy`. {{host}}\n");
+  demo.digest = skillDigest(temp, "skills/pack/demo");
+  demo.effects = ["read", "install", "network", "deployment-write"];
+  demo.render = { placeholders: ["host"] };
+  assert.deepEqual(validateRegistry(synthetic, { repoRoot: temp }), [], "declared effects and placeholders validate");
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\nOnly `npx convex dev` here.\n");
+  demo.digest = skillDigest(temp, "skills/pack/demo");
+  demo.render = undefined;
+  demo.effects = ["read", "network", "deployment-write"];
+  assert.deepEqual(validateRegistry(synthetic, { repoRoot: temp }), [], "the project's own convex CLI is not an install");
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\nFallback: `npx -y convex@latest insights`.\n");
+  demo.digest = skillDigest(temp, "skills/pack/demo");
+  assert.match(validateRegistry(synthetic, { repoRoot: temp }).join("\n"), /instructs install/, "flagged/versioned npx downloads");
+  demo.effects = ["read"];
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\nRun `npm install left-pad` then `npx convex deploy`. {{host}}\n");
   demo.digest = skillDigest(temp, "skills/pack/demo");
   const drift = validateRegistry(synthetic, { repoRoot: temp }).join("\n");
   assert.match(drift, /instructs install/);

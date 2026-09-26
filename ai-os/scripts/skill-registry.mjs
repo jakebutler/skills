@@ -42,8 +42,10 @@ export const EFFECTS = [
 // Command families a skill body can instruct. Each detected family must be declared
 // in `effects` (gates selection) or `mentionedEffects` (returned, never granted).
 const EFFECT_PATTERNS = [
-  ["install", /\b(?:npm (?:install|i)|pnpm add|yarn add|bun add)\s|\bnpx\s+(?!convex\b)[@a-z]/],
-  ["network", /\bnpx\s+[@a-z]|\bcurl\s|\bwget\s/],
+  // `npx convex ...` runs the project's installed CLI; any other package, a pinned
+  // version (`convex@latest`) or flags before the package (`npx -y`) can download.
+  ["install", /\b(?:npm (?:install|i)|pnpm add|yarn add|bun add)\s|\bnpx\s+(?:-{1,2}[a-z-]+\s+)*(?!convex[\s`'")]|convex$)[@a-z]/m],
+  ["network", /\bnpx\s+(?:-{1,2}[a-z-]+\s+)*[@a-z]|\bcurl\s|\bwget\s/],
   ["deployment-write", /\bconvex (?:dev|deploy|run|import)\b/],
   ["deployment-read", /\bconvex (?:insights|logs|data|env list)\b/],
   ["github-write", /\bgh (?:issue|pr) (?:create|edit|comment)\b/],
