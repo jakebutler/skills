@@ -13,7 +13,10 @@ const write = (dir, file, text) => {
   fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
   fs.writeFileSync(path.join(dir, file), text);
 };
-const identity = (model) => observeIdentity({ host: "opencode", sessionId: `s-${model}`, observedModel: model, provider: "digitalocean", evidenceSource: "host-session-header" });
+const identity = (model, families = null) => {
+  const observed = observeIdentity({ host: "opencode", sessionId: `s-${model}`, observedModel: model, provider: "digitalocean", evidenceSource: "host-session-header" });
+  return families ? { ...observed, family: families[0], families } : observed;
+};
 const checks = [{ command: ["node", "run-checks.mjs"], timeoutMs: 10_000 }];
 const writeChange = (lane, taskId, holder, files) => {
   const leased = lane.lease(taskId, { holder, permittedPaths: Object.keys(files) });
@@ -39,6 +42,7 @@ try {
   assert.deepEqual(plan.serialized.map((item) => `${item.task}>${item.after}:${item.reason}`), ["C>A:overlapping paths", "D>A:ambiguous paths", "D>C:ambiguous paths"]);
   assert.throws(() => planWriters([{ id: "x", paths: ["a"], dependsOn: ["y"] }, { id: "y", paths: ["b"], dependsOn: ["x"] }]), /cycle/);
   assert.throws(() => planWriters([{ id: "x", paths: ["a"], dependsOn: ["nope"] }]), /unknown task/);
+  assert.throws(() => planWriters([{ id: "duplicate", paths: ["a"] }, { id: "duplicate", paths: ["b"] }]), /duplicate task id/);
 
   // Source: a scale factor and a check runner over every checks/*.mjs file.
   fs.mkdirSync(source);
@@ -69,6 +73,7 @@ try {
   // the leased workspace and stays within that lease's permitted paths.
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("glm-5.3") }).reason, /exact patch collected from the leased workspace/);
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: a.patch.patch, patchHash: a.patch.patchHash, identity: null }).reason, /author identity is missing or malformed/);
+  assert.match(lane.submit({ taskId: "B", leaseId: b.leased.leaseId, baseCommit: b.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("glm-5.3", ["deepseek"]) }).reason, /author identity is missing or malformed/);
   const outOfScope = lane.lease("O", { holder: "worker-out", permittedPaths: ["src/**"] });
   write(outOfScope.dir, "docs/out-of-scope.md", "must not apply\n");
   const leakedManifest = lane.manifest();
@@ -152,7 +157,7 @@ try {
   assert.equal(manifest.candidates[0].tree, first.tree);
   assert.ok(savedManifest.candidates[0].checks.length > 0);
   assert.equal(savedManifest.candidates[0].tree, first.tree);
-  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch is not the exact patch collected from the leased workspace", "author identity is missing or malformed", "leased workspace is not an eligible patch", "patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
+  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch is not the exact patch collected from the leased workspace", "author identity is missing or malformed", "author identity is missing or malformed", "leased workspace is not an eligible patch", "patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
   assert.ok(manifest.quarantine.every((item) => typeof item.patch === "string"), "quarantined payloads remain inspectable");
   assert.equal(manifest.cleanup.owner, "integration-lane");
   assert.equal(crypto.createHash("sha256").update(a.patch.patch).digest("hex"), manifest.submissions[0].patchHash);

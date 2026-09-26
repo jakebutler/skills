@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { IDENTITY_EVIDENCE_SOURCES, resolveFamily } from "./families.mjs";
 import { recordAuthor, relevantFamilies, reviewEligibility } from "./policy.mjs";
 import { collectPatch, prepareWorkspace, runChecks } from "./worker.mjs";
 
@@ -41,7 +42,11 @@ export function pathsOverlap(a, b) {
 // Waves of tasks that may run in parallel: dependencies come first, and overlapping
 // or ambiguous tasks never share a wave.
 export function planWriters(tasks) {
-  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const byId = new Map();
+  for (const task of tasks) {
+    if (byId.has(task.id)) throw new Error(`duplicate task id ${task.id}`);
+    byId.set(task.id, task);
+  }
   const wave = new Map();
   const visiting = new Set();
   const waves = [];
@@ -121,14 +126,15 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (preservedDir) fs.writeFileSync(path.join(preservedDir, "manifest.json"), JSON.stringify(manifest(), null, 2));
     return { accepted: false, reason };
   };
-  const validAuthorIdentity = (identity) => Boolean(
-    identity?.verified === true
-      && typeof identity.observedModel === "string"
-      && identity.observedModel.length > 0
-      && Array.isArray(identity.families)
-      && identity.families.length > 0
-      && identity.families.every((family) => typeof family === "string" && family.length > 0),
-  );
+  const normalizedAuthorIdentity = (identity) => {
+    if (!identity?.verified || typeof identity.observedModel !== "string" || !identity.observedModel
+      || typeof identity.host !== "string" || typeof identity.provider !== "string"
+      || !IDENTITY_EVIDENCE_SOURCES.includes(identity.evidenceSource)
+      || !Array.isArray(identity.families) || !identity.families.length) return null;
+    const resolved = resolveFamily(identity.observedModel);
+    if (identity.family !== resolved.family || [...identity.families].sort().join(",") !== [...resolved.families].sort().join(",")) return null;
+    return { ...identity, family: resolved.family, families: resolved.families, lineage: resolved.lineage };
+  };
 
   // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
   function submit({ taskId, leaseId, baseCommit: patchBase, patch, patchHash, identity, attemptId }) {
@@ -141,7 +147,8 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (patchBase !== current.base) return reject(entry, "patch base differs from the lease base: produce a new candidate");
     if (sha256(patch) !== patchHash) return reject(entry, "patch content does not match its hash");
     if (submissions.some((item) => item.patchHash === patchHash)) return reject(entry, "duplicate of accepted work");
-    if (!validAuthorIdentity(identity)) return reject(entry, "author identity is missing or malformed");
+    const authorIdentity = normalizedAuthorIdentity(identity);
+    if (!authorIdentity) return reject(entry, "author identity is missing or malformed");
     let collected;
     try {
       collected = collectPatch(current.dir, { baseCommit: current.base, permittedPaths: current.permittedPaths });
@@ -158,8 +165,8 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     git(integration.dir, ["apply", "--binary", "--index", "-"], patch);
     git(integration.dir, ["commit", "--quiet", "--no-verify", "-m", `integrate ${taskId} (${patchHash.slice(0, 12)})`]);
     head = git(integration.dir, ["rev-parse", "HEAD"]).trim();
-    recordAuthor(provenance, { attemptId: attemptId ?? leaseId, identity });
-    submissions.push({ ...entry, id: `sub-${submissions.length + 1}`, families: [...identity.families], headAfter: head });
+    recordAuthor(provenance, { attemptId: attemptId ?? leaseId, identity: authorIdentity });
+    submissions.push({ ...entry, id: `sub-${submissions.length + 1}`, families: [...authorIdentity.families], headAfter: head });
     current.state = "consumed";
     return { accepted: true, head };
   }
