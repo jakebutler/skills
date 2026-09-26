@@ -88,6 +88,11 @@ repeatedAttemptIds.emit({ kind: "attempt", sessionId: "session-b", taskId: "task
 assert.equal(repeatedAttemptIds.report().attempts.failed, 1, "settlements stay within their run context");
 assert.equal(repeatedAttemptIds.report().attempts.succeeded, 1);
 
+const optionalInference = createTelemetryLedger();
+optionalInference.emit({ kind: "reservation", sessionId: "session-optional", taskId: "task-optional", attemptId: "attempt-optional", details: { permitId: "permit-optional" } });
+optionalInference.emit({ kind: "settlement", sessionId: "session-optional", taskId: "task-optional", attemptId: "attempt-optional", inferenceId: "inference-optional", details: { permitId: "permit-optional" }, outcome: "success" });
+assert.equal(optionalInference.report().reconciliation.reconciled, true, "optional inference ids do not break reconciliation");
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
