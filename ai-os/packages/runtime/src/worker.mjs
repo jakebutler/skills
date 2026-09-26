@@ -63,7 +63,7 @@ export function buildWorkerPacket({ goal, contract, exclusions = [], permittedPa
 // Disposable clone at an exact base: the source checkout is never the workspace.
 export function prepareWorkspace({ sourceRepo, baseCommit, root = os.tmpdir() }) {
   const dir = fs.mkdtempSync(path.join(root, "ai-os-worker-"));
-  execFileSync("git", ["clone", "--quiet", "--no-local", sourceRepo, dir], { encoding: "utf8" });
+  execFileSync("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local", sourceRepo, dir], { encoding: "utf8" });
   git(dir, ["checkout", "--quiet", "--detach", baseCommit]);
   const base = git(dir, ["rev-parse", "HEAD"]).trim();
   if (base !== git(sourceRepo, ["rev-parse", `${baseCommit}^{commit}`]).trim()) throw new Error("workspace base does not match the requested snapshot");

@@ -1,0 +1,189 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { recordAuthor, relevantFamilies, reviewEligibility } from "./policy.mjs";
+import { prepareWorkspace, runChecks } from "./worker.mjs";
+
+// Parallel isolated writers and a single integration lane (S12). Writers work in
+// their own cloned workspaces under single-writer leases; bounded patches bound to
+// their base and content identity go to one integration owner, which applies them
+// without force, tests the combined state and records every incorporated author for
+// outside-family coverage. Nothing here writes into the user's checkout.
+
+const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+const git = (cwd, args, input) => execFileSync("git", args, { cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] });
+
+// Conservative overlap: the part of each path pattern before its first glob
+// character is compared as a prefix. A task with no paths (or "**") is ambiguous and
+// overlaps everything.
+function prefixOf(pattern) {
+  const index = pattern.search(/[*?[{]/);
+  return index === -1 ? pattern : pattern.slice(0, index);
+}
+
+export function pathsOverlap(a, b) {
+  if (!a?.length || !b?.length) return true;
+  return a.some((left) => b.some((right) => {
+    const x = prefixOf(left);
+    const y = prefixOf(right);
+    return x === "" || y === "" || x.startsWith(y) || y.startsWith(x);
+  }));
+}
+
+// Waves of tasks that may run in parallel: dependencies come first, and overlapping
+// or ambiguous tasks never share a wave.
+export function planWriters(tasks) {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const wave = new Map();
+  const visiting = new Set();
+  const waves = [];
+  const serialized = [];
+  const place = (task) => {
+    if (wave.has(task.id)) return wave.get(task.id);
+    if (visiting.has(task.id)) throw new Error(`dependency cycle at ${task.id}`);
+    visiting.add(task.id);
+    let index = 0;
+    for (const dep of task.dependsOn ?? []) {
+      if (!byId.has(dep)) throw new Error(`${task.id} depends on unknown task ${dep}`);
+      index = Math.max(index, place(byId.get(dep)) + 1);
+    }
+    for (;; index += 1) {
+      const clash = (waves[index] ?? []).find((other) => pathsOverlap(task.paths, byId.get(other).paths));
+      if (!clash) break;
+      serialized.push({ task: task.id, after: clash, reason: task.paths?.length && byId.get(clash).paths?.length ? "overlapping paths" : "ambiguous paths" });
+    }
+    (waves[index] ??= []).push(task.id);
+    wave.set(task.id, index);
+    visiting.delete(task.id);
+    return index;
+  };
+  for (const task of tasks) place(task);
+  return { waves, serialized };
+}
+
+export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance, isClosed = () => false }) {
+  fs.mkdirSync(root, { recursive: true });
+  const integration = prepareWorkspace({ sourceRepo, baseCommit, root });
+  git(integration.dir, ["config", "user.email", "integration@ai-os.invalid"]);
+  git(integration.dir, ["config", "user.name", "ai-os integration lane"]);
+  const leases = new Map(); // taskId -> current lease
+  const submissions = [];
+  const quarantine = [];
+  const candidates = [];
+  const owned = [integration.dir];
+  let sequence = 0;
+  let head = integration.baseCommit;
+
+  const refuseIfClosed = (what) => {
+    if (isClosed()) throw new Error(`coordinator closed: no ${what}`);
+  };
+
+  // One writer per task workspace. A lease starts from the current integration head,
+  // so a writer resolving a conflict works on top of accepted work.
+  function lease(taskId, { holder }) {
+    refuseIfClosed("new writer leases or dependent launches");
+    const current = leases.get(taskId);
+    if (current && current.state === "active") throw new Error(`task ${taskId} already has an active writer lease`);
+    const workspace = prepareWorkspace({ sourceRepo: integration.dir, baseCommit: head, root });
+    owned.push(workspace.dir);
+    const record = { leaseId: `lease-${(sequence += 1)}`, taskId, holder, base: head, dir: workspace.dir, state: "active" };
+    leases.set(taskId, record);
+    return { leaseId: record.leaseId, dir: record.dir, baseCommit: record.base };
+  }
+
+  // Only the current holder releases; a late holder cannot release its successor.
+  function release(taskId, leaseId) {
+    const current = leases.get(taskId);
+    if (!current || current.leaseId !== leaseId || current.state !== "active") return { released: false, reason: "not the current active lease" };
+    current.state = "released";
+    return { released: true };
+  }
+
+  function revoke(taskId, reason) {
+    const current = leases.get(taskId);
+    if (current?.state === "active") Object.assign(current, { state: "revoked", reason });
+  }
+
+  const reject = (entry, reason) => {
+    quarantine.push({ ...entry, reason });
+    return { accepted: false, reason };
+  };
+
+  // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
+  function submit({ taskId, leaseId, baseCommit: patchBase, patch, patchHash, identity, attemptId }) {
+    const entry = { taskId, leaseId, patchHash, base: patchBase, at: Date.now() };
+    const current = leases.get(taskId);
+    if (!current || current.leaseId !== leaseId || current.state !== "active") return reject(entry, "stale or revoked lease: late work is kept, never applied");
+    if (patchBase !== current.base) return reject(entry, "patch base differs from the lease base: produce a new candidate");
+    if (sha256(patch) !== patchHash) return reject(entry, "patch content does not match its hash");
+    if (submissions.some((item) => item.patchHash === patchHash)) return reject(entry, "duplicate of accepted work");
+    try {
+      git(integration.dir, ["apply", "--check", "--binary", "-"], patch);
+    } catch {
+      return reject(entry, "conflicts with accepted integration: an eligible author must resolve it on a new lease");
+    }
+    git(integration.dir, ["apply", "--binary", "--index", "-"], patch);
+    git(integration.dir, ["commit", "--quiet", "--no-verify", "-m", `integrate ${taskId} (${patchHash.slice(0, 12)})`]);
+    head = git(integration.dir, ["rev-parse", "HEAD"]).trim();
+    recordAuthor(provenance, { attemptId: attemptId ?? leaseId, identity });
+    submissions.push({ ...entry, id: `sub-${submissions.length + 1}`, families: [...identity.families], headAfter: head });
+    current.state = "consumed";
+    return { accepted: true, head };
+  }
+
+  // Freeze a combined candidate and test it as a whole. Earlier candidates stay frozen.
+  function integrate({ checks }) {
+    refuseIfClosed("integration");
+    if (!submissions.length) throw new Error("nothing accepted to integrate");
+    const results = runChecks(integration.dir, checks);
+    const candidate = {
+      id: `candidate-${candidates.length + 1}`,
+      baseCommit: integration.baseCommit,
+      headCommit: head,
+      tree: git(integration.dir, ["rev-parse", "HEAD^{tree}"]).trim(),
+      includes: submissions.map((item) => item.id),
+      authorFamilies: [...relevantFamilies(provenance)].sort(),
+      checks: results,
+      status: results.every((result) => result.passed) ? "combined-checks-passed" : "combined-checks-failed",
+    };
+    candidates.push(Object.freeze(structuredClone(candidate)));
+    return candidate;
+  }
+
+  // Coverage of the final behavior must come from outside every incorporated author
+  // and every coordinator.
+  const reviewCoverage = (reviewerIdentity) => reviewEligibility(provenance, reviewerIdentity);
+
+  function manifest() {
+    return {
+      format: "ai-os-integration-manifest-v1",
+      baseCommit: integration.baseCommit,
+      head,
+      leases: [...leases.values()].map(({ leaseId, taskId, holder, base, state, reason }) => ({ leaseId, taskId, holder, base, state, reason: reason ?? null })),
+      submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families })),
+      quarantine: quarantine.map(({ taskId, leaseId, patchHash, reason }) => ({ taskId, leaseId, patchHash, reason })),
+      candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes })),
+      cleanup: { owner: "integration-lane", dirs: [...owned] },
+    };
+  }
+
+  // On interruption: keep the manifest and every writer's uncommitted work as patches.
+  function preserve(dir) {
+    fs.mkdirSync(path.join(dir, "patches"), { recursive: true });
+    for (const record of leases.values()) {
+      if (!fs.existsSync(record.dir)) continue;
+      git(record.dir, ["add", "-A"]);
+      const patch = git(record.dir, ["diff", "--cached", "--binary", record.base]);
+      if (patch) fs.writeFileSync(path.join(dir, "patches", `${record.leaseId}.patch`), patch);
+    }
+    fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest(), null, 2));
+    return manifest();
+  }
+
+  function cleanup() {
+    for (const dir of owned) fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  return { lease, release, revoke, submit, integrate, reviewCoverage, manifest, preserve, cleanup, head: () => head, candidates: () => candidates.map((item) => structuredClone(item)) };
+}
