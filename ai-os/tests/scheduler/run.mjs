@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { concurrencyDecision, createScheduler, JOB_STATES, jobIdentity } from "../../packages/runtime/src/index.mjs";
+
+let clock = 1_000_000;
+const now = () => clock;
+const tree = (n) => String(n).repeat(40).slice(0, 40);
+const scope = { projectId: "lab-backend", lab: null, audience: "participant" };
+const capacity = () => ({ executorSlots: 3, reviewReservedSlots: 1, buildSlots: 1, globalCredits: 10, models: { "glm-5.3": { rpm: 4, tpm: 100_000 }, "kimi-k3": { rpm: 4, tpm: 100_000 } } });
+const writer = (goal, extra = {}) => ({ goal, scope, sourceTree: tree(1), role: "implement", modelId: "glm-5.3", estimate: { tokens: 10_000, credits: 1 }, ...extra });
+const reviewer = (goal, extra = {}) => ({ goal, scope, sourceTree: tree(1), role: "review", modelId: "kimi-k3", estimate: { tokens: 10_000, credits: 1 }, ...extra });
+
+assert.deepEqual([...JOB_STATES], ["queued", "running", "succeeded", "failed", "parked", "uncertain", "cancelled"]);
+
+// Identity: same goal/scope/snapshot/role is the same work; a new revision is not.
+assert.equal(jobIdentity(writer("add slugify")), jobIdentity(writer("  add slugify ")));
+assert.notEqual(jobIdentity(writer("add slugify")), jobIdentity(writer("add slugify", { sourceTree: tree(2) })));
+assert.notEqual(jobIdentity(writer("add slugify")), jobIdentity(reviewer("add slugify")));
+assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "implement" }), /40-hex/);
+
+// Duplicates never execute twice, whether queued, running or done.
+{
+  const scheduler = createScheduler({ capacity: capacity(), now });
+  const first = scheduler.submit(writer("a"));
+  assert.equal(first.status, "queued");
+  assert.deepEqual(scheduler.submit(writer("a")), { identity: first.identity, status: "duplicate", state: "queued" });
+  const started = scheduler.next().job;
+  assert.equal(started.identity, first.identity);
+  assert.equal(scheduler.submit(writer("a")).state, "running");
+  scheduler.complete(first.identity, { outcome: "success", usage: { credits: 0.5 } });
+  assert.equal(scheduler.submit(writer("a")).state, "succeeded");
+  assert.equal(scheduler.next().job, null, "nothing left to run");
+  // A new source revision is new work.
+  assert.equal(scheduler.submit(writer("a", { sourceTree: tree(2) })).status, "queued");
+}
+
+// Concurrent reservations cannot exceed slots, spend or model rate.
+{
+  const scheduler = createScheduler({ capacity: capacity(), now });
+  for (let index = 0; index < 8; index += 1) scheduler.submit(writer(`w${index}`));
+  const started = [];
+  for (let index = 0; index < 8; index += 1) {
+    const { job } = scheduler.next();
+    if (job) started.push(job);
+  }
+  assert.equal(started.length, 2, "one of three slots is reserved for review");
+  const { waiting } = scheduler.next();
+  assert.ok(waiting.every((item) => item.reasons.includes("remaining slots are reserved for review")));
+  // Review still starts even though writers are saturated.
+  scheduler.submit(reviewer("r1"));
+  assert.equal(scheduler.next().job.role, "review", "review is not starved by writers");
+  assert.equal(scheduler.metrics().running, 3);
+  assert.equal(scheduler.metrics().peakSaturation, 1);
+
+  // Spend: the global reservation is never exceeded.
+  const spend = createScheduler({ capacity: { ...capacity(), executorSlots: 20, reviewReservedSlots: 0, globalCredits: 2.5 }, now });
+  for (let index = 0; index < 5; index += 1) spend.submit(writer(`s${index}`));
+  let count = 0;
+  while (spend.next().job) count += 1;
+  assert.equal(count, 2);
+  assert.ok(spend.next().waiting[0].reasons.includes("global spend reservation exhausted"));
+  assert.equal(spend.metrics().creditsHeld, 2);
+
+  // Rate: requests per minute and worst-case tokens per minute per model.
+  const rate = createScheduler({ capacity: { ...capacity(), executorSlots: 20, reviewReservedSlots: 0, models: { "glm-5.3": { rpm: 2, tpm: 1_000_000 } } }, now });
+  for (let index = 0; index < 4; index += 1) rate.submit(writer(`q${index}`));
+  const first = rate.next().job;
+  rate.complete(first.identity, { outcome: "success" });
+  rate.next();
+  assert.match(rate.next().waiting[0].reasons.join(), /request rate at 2\/min/);
+  clock += 61_000;
+  assert.ok(rate.next().job, "the window slides");
+  const tokens = createScheduler({ capacity: { ...capacity(), executorSlots: 20, reviewReservedSlots: 0, models: { "glm-5.3": { rpm: 100, tpm: 25_000 } } }, now });
+  tokens.submit(writer("t1", { estimate: { tokens: 10_000, outputTokens: 4_000, reasoningTokens: 4_000, credits: 0 } }));
+  tokens.submit(writer("t2", { estimate: { tokens: 10_000, outputTokens: 4_000, reasoningTokens: 4_000, credits: 0 } }));
+  assert.ok(tokens.next().job);
+  assert.match(tokens.next().waiting[0].reasons.join(), /token rate/, "worst-case output and reasoning are reserved");
+  // Unknown model capacity is not assumed.
+  const unknown = createScheduler({ capacity: capacity(), now });
+  unknown.submit(writer("u", { modelId: "new-model" }));
+  assert.match(unknown.next().waiting[0].reasons.join(), /no observed capacity/);
+  // Build/test capacity is separate from executor slots.
+  const build = createScheduler({ capacity: { ...capacity(), executorSlots: 5, reviewReservedSlots: 0 }, now });
+  build.submit(writer("b1", { needsBuild: true }));
+  build.submit(writer("b2", { needsBuild: true }));
+  build.submit(writer("b3"));
+  assert.ok(build.next().job);
+  const afterBuild = build.next().job;
+  assert.equal(afterBuild.goal, "b3", "a job without a build need proceeds while build slots are full");
+}
+
+// Impossible families stay blocked, dependencies gate readiness, priorities age.
+{
+  const scheduler = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now, agingMs: 1_000, maxAgeBoost: 3 });
+  const blocked = scheduler.submit(reviewer("impossible", { eligible: () => ({ ok: false, reason: "no outside-family reviewer" }) }));
+  const build = scheduler.submit(writer("build"));
+  const review = scheduler.submit(reviewer("review-build", { dependsOn: [build.identity] }));
+  const low = scheduler.submit(writer("low", { priority: 0 }));
+  const high = scheduler.submit(writer("high", { priority: 2 }));
+  clock += 10_000; // everything aged the same
+  const firstJob = scheduler.next().job;
+  assert.equal(firstJob.identity, high.identity, "equal aging keeps relative priority");
+  const waiting = scheduler.next().waiting;
+  assert.match(waiting.find((item) => item.identity === blocked.identity).reasons[0], /ineligible: no outside-family reviewer/);
+  assert.match(waiting.find((item) => item.identity === review.identity).reasons.join(), /waiting on/);
+  scheduler.complete(high.identity, { outcome: "success" });
+  // Aging lets an old low-priority job overtake a fresh higher-priority one (bounded).
+  const fresh = scheduler.submit(writer("fresh", { priority: 2 }));
+  const aged = scheduler.next().job;
+  assert.equal(aged.identity, build.identity, "older equal-priority work first");
+  scheduler.complete(build.identity, { outcome: "success" });
+  const afterDeps = scheduler.next().job;
+  assert.ok([review.identity, low.identity].includes(afterDeps.identity), "aged low-priority work is not starved by fresh high priority");
+  assert.notEqual(afterDeps.identity, fresh.identity);
+  assert.equal(scheduler.job(blocked.identity).state, "queued", "an impossible job is never started");
+}
+
+// Overload backs off (bounded) and then parks with a checkpoint instead of retrying.
+{
+  const scheduler = createScheduler({ capacity: capacity(), now, backoff: { baseMs: 1_000, maxMs: 3_000, maxAttempts: 3 } });
+  const { identity } = scheduler.submit(writer("flaky"));
+  const results = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let started = scheduler.next().job;
+    while (!started) {
+      clock += 500;
+      started = scheduler.next().job;
+    }
+    results.push(scheduler.complete(identity, { outcome: "overloaded", usage: { credits: 0.1 } }));
+  }
+  assert.deepEqual(results.map((result) => result.state), ["queued", "queued", "parked"]);
+  assert.match(results[2].checkpoint, /parked after 3 overloaded attempts/);
+  clock += 60_000;
+  assert.equal(scheduler.next().job, null, "a parked job never restarts by itself");
+  assert.equal(scheduler.metrics().retryWasteAttempts, 3);
+  assert.equal(scheduler.metrics().parked, 1);
+
+  // Quota reduction: fewer new starts, no runaway.
+  const shrink = createScheduler({ capacity: { ...capacity(), executorSlots: 4, reviewReservedSlots: 0 }, now });
+  for (let index = 0; index < 4; index += 1) shrink.submit(writer(`k${index}`, { estimate: { tokens: 1_000, credits: 0 } }));
+  shrink.next();
+  shrink.setCapacity({ models: { "glm-5.3": { rpm: 1, tpm: 100_000 } } });
+  assert.match(shrink.next().waiting[0].reasons.join(), /request rate at 1\/min/);
+  shrink.setCapacity({ models: { "glm-5.3": { rpm: 100, tpm: 100_000 } }, executorSlots: 1 });
+  assert.match(shrink.next().waiting[0].reasons.join(), /no executor slot/);
+
+  // A lost response or executor loss holds capacity until reconciled; never auto-retried.
+  const lost = createScheduler({ capacity: { ...capacity(), executorSlots: 2, reviewReservedSlots: 0 }, now });
+  const a = lost.submit(writer("lost-a"));
+  const b = lost.submit(writer("lost-b"));
+  lost.submit(writer("lost-c"));
+  lost.next();
+  lost.next();
+  assert.deepEqual(lost.complete(a.identity, { outcome: "uncertain" }), { state: "uncertain" });
+  assert.deepEqual(lost.executorLost(b.identity), { state: "uncertain", executorSlots: 1 });
+  assert.match(lost.next().waiting[0].reasons.join(), /no executor slot/, "uncertain work keeps its slot");
+  assert.equal(lost.submit(writer("lost-a")).status, "duplicate", "uncertain work is not resubmitted");
+  assert.deepEqual(lost.reconcile(a.identity, { observed: "unknown" }), { state: "uncertain" });
+  assert.deepEqual(lost.reconcile(a.identity, { observed: "completed", usage: { credits: 0.4 } }), { state: "succeeded" });
+  assert.throws(() => lost.reconcile(a.identity, { observed: "completed" }), /is succeeded, not uncertain/);
+  assert.deepEqual(lost.reconcile(b.identity, { observed: "not-run" }), { state: "queued" });
+}
+
+// Close prevents new dequeue and launch even when capacity frees up.
+{
+  const scheduler = createScheduler({ capacity: capacity(), now });
+  const { identity } = scheduler.submit(writer("x"));
+  scheduler.submit(writer("y"));
+  scheduler.next();
+  scheduler.close();
+  scheduler.complete(identity, { outcome: "success" });
+  assert.deepEqual(scheduler.next(), { job: null, reason: "closed: no new dequeue or launch" });
+  assert.equal(scheduler.submit(writer("z")).status, "refused");
+  const cancelable = createScheduler({ capacity: capacity(), now });
+  const queued = cancelable.submit(writer("c"));
+  cancelable.cancel(queued.identity);
+  assert.equal(cancelable.job(queued.identity).state, "cancelled");
+  assert.equal(cancelable.submit(writer("c")).status, "queued", "cancelled work can be submitted again");
+  cancelable.next();
+  assert.throws(() => cancelable.cancel(queued.identity), /only queued jobs/);
+}
+
+// Metrics expose queue delay; adoption needs measured gains with unchanged gates.
+{
+  const scheduler = createScheduler({ capacity: capacity(), now });
+  const { identity } = scheduler.submit(writer("m"));
+  clock += 5_000;
+  scheduler.next();
+  scheduler.complete(identity, { outcome: "success" });
+  assert.deepEqual(scheduler.metrics().queueDelayMs, { mean: 5_000, max: 5_000 });
+  assert.equal(scheduler.metrics().acceptedCompletions, 1);
+  const base = { gatePassRate: 0.9, reviewPassRate: 0.8, retryWaste: 10, acceptedPerHour: 4, p50LatencyMs: 600_000 };
+  assert.deepEqual(concurrencyDecision({ baseline: base, candidate: { ...base } }), { adopt: false, reasons: ["no measured gain in accepted throughput or latency (more agents alone is not a win)"] });
+  assert.equal(concurrencyDecision({ baseline: base, candidate: { ...base, acceptedPerHour: 6 } }).adopt, true);
+  assert.match(concurrencyDecision({ baseline: base, candidate: { ...base, acceptedPerHour: 9, gatePassRate: 0.7 } }).reasons.join(), /quality gate pass rate fell/);
+  assert.match(concurrencyDecision({ baseline: base, candidate: { ...base, acceptedPerHour: 9, reviewPassRate: 0.5 } }).reasons.join(), /review pass rate fell/);
+  assert.match(concurrencyDecision({ baseline: base, candidate: { ...base, acceptedPerHour: 9, retryWaste: 20 } }).reasons.join(), /retry waste/);
+}
+console.log("scheduler fixtures passed (synthetic clock and capacity; not a live concurrency experiment)");
