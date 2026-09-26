@@ -173,21 +173,27 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
   // their endings as uncertain, so the session can reach paused.
   // The timeout is recorded first; cancellation delivery is best effort and never
   // blocks drain settlement.
-  function reap() {
-    const reaped = [];
-    const time = now();
-    for (const attempt of attempts.values()) {
-      if (!["running", "draining"].includes(attempt.status)) continue;
-      if (time < attempt.deadline && time < attempt.leaseExpiresAt) continue;
-      markUncertain(attempt, "timed-out");
-      reaped.push(attempt.attemptId);
-      // Request cancellation now (not deferred), but never wait for it.
+  // Request cancellation for each attempt without letting any callback block the
+  // others or the state transition that already happened.
+  function requestCancel(list) {
+    for (const attempt of list) {
       try {
         Promise.resolve(attempt.cancel?.()).catch(() => {});
       } catch {}
     }
+  }
+
+  function reap() {
+    const time = now();
+    const expired = [...attempts.values()].filter(
+      (attempt) => ["running", "draining"].includes(attempt.status) && (time >= attempt.deadline || time >= attempt.leaseExpiresAt),
+    );
+    // Record every timeout and settle the drain before any callback runs.
+    for (const attempt of expired) markUncertain(attempt, "timed-out");
     settleDrain();
-    return { reaped, state };
+    const result = { reaped: expired.map((attempt) => attempt.attemptId), state };
+    requestCancel(expired);
+    return result;
   }
 
   // Cancel requests termination; it never finishes the assignment.

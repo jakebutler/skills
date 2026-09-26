@@ -153,6 +153,31 @@ assert.ok(DRAIN_FORBIDDEN_STEPS.every((step) => !DRAIN_ALLOWED_STEPS.includes(st
   assert.equal(fixture.dispatcher.permits().find((item) => item.id === p.id).state, "uncertain", "an invalid outcome does not clear uncertainty");
 }
 
+// A slow synchronous cancel callback cannot hold the drain open: state is final first.
+{
+  const fixture = dispatchFixture();
+  let seenState = null;
+  const session = createSession({ dispatcher: fixture.dispatcher, supervisor: { kind: "detached-fixture", survivesParent: true }, now: () => fixture.clock.now });
+  const p = fixture.dispatcher.permit(fixture.request(glm));
+  session.register({
+    attemptId: "S",
+    permitId: p.id,
+    routeId: glm.id,
+    deadline: fixture.clock.now + 1_000,
+    leaseExpiresAt: fixture.clock.now + 1_000,
+    cancel: () => {
+      seenState = session.state;
+      const until = Date.now() + 50;
+      while (Date.now() < until) {}
+    },
+  });
+  session.start("S");
+  session.close();
+  fixture.clock.now += 2_000;
+  assert.deepEqual(session.reap(), { reaped: ["S"], state: "paused" });
+  assert.equal(seenState, "paused", "the drain settled before the callback ran");
+}
+
 // Registration is validated: unique ids, real reserved permits, route from the permit.
 {
   const fixture = dispatchFixture();
