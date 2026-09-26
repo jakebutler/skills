@@ -343,7 +343,12 @@ function countKnown(events, predicate) {
 function reconciliation(events) {
   const reservations = events.filter((event) => event.kind === "reservation");
   const settlements = events.filter((event) => event.kind === "settlement");
-  const idOf = (event) => event.attemptId ?? event.details.permitId ?? event.details.settlementId ?? event.eventId;
+  const idOf = (event) => JSON.stringify([
+    event.sessionId ?? null,
+    event.taskId ?? null,
+    event.request?.inferenceId ?? null,
+    event.attemptId ?? event.details.permitId ?? event.details.settlementId ?? event.eventId,
+  ]);
   const reserved = new Set(reservations.map(idOf));
   const settled = new Set(settlements.map(idOf));
   return {
@@ -364,14 +369,27 @@ export function buildTelemetryReport(input) {
   const progressEvents = allEvents.filter((event) => !NON_PROGRESS_KINDS.includes(event.kind));
   const ignoredEventCount = allEvents.length - progressEvents.length;
   const attempts = progressEvents.filter((event) => event.kind === "attempt");
-  const settlementOutcomes = new Map();
-  for (const event of progressEvents.filter((item) => item.kind === "settlement")) {
-    const key = event.attemptId ?? event.details.permitId ?? null;
-    if (key && event.outcome) settlementOutcomes.set(key, event.outcome);
-  }
-  const attemptOutcome = (event) => settlementOutcomes.has(event.attemptId ?? event.details.permitId ?? null)
-    ? settlementOutcomes.get(event.attemptId ?? event.details.permitId ?? null)
-    : event.outcome ?? null;
+  const settlements = progressEvents.filter((event) => event.kind === "settlement");
+  const lifecycleContext = (event) => ({
+    sessionId: event.sessionId ?? null,
+    taskId: event.taskId ?? null,
+    inferenceId: event.request?.inferenceId ?? null,
+    attemptId: event.attemptId ?? null,
+    permitId: event.details?.permitId ?? null,
+  });
+  const sameLifecycle = (left, right) => {
+    const leftContext = lifecycleContext(left);
+    const rightContext = lifecycleContext(right);
+    for (const field of ["sessionId", "taskId", "inferenceId", "attemptId", "permitId"]) {
+      if (leftContext[field] !== null && rightContext[field] !== null && leftContext[field] !== rightContext[field]) return false;
+    }
+    return ["attemptId", "permitId", "inferenceId"].some((field) => leftContext[field] !== null && leftContext[field] === rightContext[field]);
+  };
+  const attemptOutcome = (event) => {
+    const matches = settlements.filter((settlement) => sameLifecycle(event, settlement));
+    if (matches.length === 1 && matches[0].outcome) return matches[0].outcome;
+    return event.outcome ?? null;
+  };
   const taskEvents = progressEvents.filter((event) => event.kind === "task");
   const reviewEvents = progressEvents.filter((event) => event.kind === "review");
   const acceptedChanges = countKnown(progressEvents, (event) => event.details.acceptedChange === true || (event.kind === "change" && ["accepted", "succeeded", "success"].includes(event.outcome)));

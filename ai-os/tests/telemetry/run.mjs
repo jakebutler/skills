@@ -81,6 +81,13 @@ providerOutcome.emit({ kind: "settlement", inferenceId: "outcome-1", attemptId: 
 assert.equal(providerOutcome.events().find((event) => event.kind === "settlement").outcome, "failure");
 assert.equal(providerOutcome.report().attempts.failed, 1);
 
+const repeatedAttemptIds = createTelemetryLedger();
+repeatedAttemptIds.emit({ kind: "attempt", sessionId: "session-a", taskId: "task-a", attemptId: "writer-0", outcome: "failure" });
+repeatedAttemptIds.emit({ kind: "settlement", sessionId: "session-b", taskId: "task-b", attemptId: "writer-0", outcome: "success" });
+repeatedAttemptIds.emit({ kind: "attempt", sessionId: "session-b", taskId: "task-b", attemptId: "writer-0", outcome: "success" });
+assert.equal(repeatedAttemptIds.report().attempts.failed, 1, "settlements stay within their run context");
+assert.equal(repeatedAttemptIds.report().attempts.succeeded, 1);
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
