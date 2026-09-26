@@ -8,7 +8,8 @@ import crypto from "node:crypto";
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const WINDOW_MS = 60_000;
-export const JOB_STATES = Object.freeze(["queued", "running", "succeeded", "failed", "parked", "uncertain", "cancelled"]);
+export const JOB_STATES = Object.freeze(["queued", "reserved", "running", "succeeded", "failed", "parked", "uncertain", "cancelled"]);
+const ESTIMATE_FIELDS = ["tokens", "outputTokens", "reasoningTokens", "credits"];
 
 function stable(value) {
   return JSON.stringify(value, (key, item) => (item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
@@ -30,16 +31,24 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   let closed = false;
   let sequence = 0;
   let creditsHeld = 0;
+  let creditsSpent = 0; // settled spend counts against the global ceiling for good
   let peakRunning = 0;
   const finished = [];
 
   const running = () => [...jobs.values()].filter((job) => job.state === "running");
-  // Uncertain jobs keep holding their slot and credits until reconciled.
-  const holding = () => [...jobs.values()].filter((job) => job.state === "running" || job.state === "uncertain");
-  const recent = (modelId) => starts.filter((start) => start.modelId === modelId && start.at > now() - WINDOW_MS);
+  // Reserved (dequeued, awaiting its dispatcher permit) and uncertain jobs keep
+  // holding their slot and credits.
+  const holding = () => [...jobs.values()].filter((job) => ["reserved", "running", "uncertain"].includes(job.state));
+  // Rate windows count launches plus reservations that may launch now.
+  const recent = (modelId) => [
+    ...starts.filter((start) => start.modelId === modelId && start.at > now() - WINDOW_MS),
+    ...[...jobs.values()].filter((job) => job.state === "reserved" && job.modelId === modelId).map((job) => ({ tokens: worstCaseTokens(job.estimate) })),
+  ];
 
   function submit(job) {
     if (closed) return { status: "refused", reason: "scheduler closed" };
+    const bad = ESTIMATE_FIELDS.filter((key) => job.estimate?.[key] !== undefined && !(Number.isFinite(job.estimate[key]) && job.estimate[key] >= 0));
+    if (bad.length) throw new Error(`estimate ${bad.join(", ")} must be finite and non-negative`);
     const identity = jobIdentity(job);
     const existing = jobs.get(identity);
     // Queued, running, uncertain, parked or completed work is not submitted twice.
@@ -83,13 +92,15 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
       if (window.length + 1 > model.rpm) reasons.push(`${job.modelId} request rate at ${model.rpm}/min`);
       if (window.reduce((sum, start) => sum + start.tokens, 0) + worstCaseTokens(job.estimate) > model.tpm) reasons.push(`${job.modelId} token rate at ${model.tpm}/min`);
     }
-    if (creditsHeld + job.estimate.credits > limits.globalCredits) reasons.push("global spend reservation exhausted");
+    if (creditsSpent + creditsHeld + job.estimate.credits > limits.globalCredits) reasons.push("global spend reservation exhausted");
     return reasons;
   }
 
   const effectivePriority = (job) => job.priority + Math.min(maxAgeBoost, Math.floor((now() - job.enqueuedAt) / agingMs));
 
-  // Start the best ready job within capacity, or explain why nothing can start.
+  // Reserve the best ready job within capacity, or explain why nothing can start.
+  // The caller then obtains the task dispatcher's permit and calls launch(), or
+  // unreserve() when the permit is denied; neither path is counted as an attempt.
   function next() {
     if (closed) return { job: null, reason: "closed: no new dequeue or launch" };
     const queued = [...jobs.values()].filter((job) => job.state === "queued").sort((a, b) => effectivePriority(b) - effectivePriority(a) || a.order - b.order);
@@ -100,14 +111,9 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
         waiting.push({ identity: job.identity, reasons });
         continue;
       }
-      job.state = "running";
-      job.attempts += 1;
-      job.startedAt = now();
-      job.queueDelayMs = job.startedAt - job.enqueuedAt;
+      job.state = "reserved";
       job.heldCredits = job.estimate.credits;
       creditsHeld += job.heldCredits;
-      starts.push({ at: now(), modelId: job.modelId, tokens: worstCaseTokens(job.estimate) });
-      peakRunning = Math.max(peakRunning, running().length);
       return { job: { identity: job.identity, role: job.role, modelId: job.modelId, goal: job.goal, attempt: job.attempts, estimate: { ...job.estimate } } };
     }
     return { job: null, waiting };
@@ -120,19 +126,46 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     return job;
   }
 
+  function launch(identity) {
+    const job = get(identity, "reserved");
+    if (closed) {
+      unreserve(identity, "closed before launch");
+      return { launched: false, reason: "closed: no new launch" };
+    }
+    job.state = "running";
+    job.attempts += 1;
+    job.startedAt = now();
+    job.queueDelayMs = job.startedAt - job.enqueuedAt;
+    starts.push({ at: now(), modelId: job.modelId, tokens: worstCaseTokens(job.estimate) });
+    peakRunning = Math.max(peakRunning, running().length);
+    return { launched: true, attempt: job.attempts };
+  }
+
+  function unreserve(identity, reason) {
+    const job = get(identity, "reserved");
+    creditsHeld -= job.heldCredits;
+    job.heldCredits = 0;
+    job.state = "queued";
+    job.lastDenial = reason ?? null;
+    return { state: job.state };
+  }
+
   // outcome: success | failure | overloaded (429/5xx backpressure) | uncertain (lost response).
   function complete(identity, { outcome, usage = null }) {
     const job = get(identity, "running");
     if (!["success", "failure", "overloaded", "uncertain"].includes(outcome)) throw new Error(`unknown outcome ${outcome}`);
     const spent = usage?.credits ?? job.heldCredits;
-    finished.push({ identity, outcome, role: job.role, queueDelayMs: job.queueDelayMs, tokens: usage?.tokens ?? null, at: now() });
+    const record = { identity, outcome, role: job.role, queueDelayMs: job.queueDelayMs, tokens: usage?.tokens ?? null, at: now() };
+    finished.push(record);
     if (outcome === "uncertain") {
       // Effects unknown: keep holding capacity; never retried automatically.
       job.state = "uncertain";
+      job.pendingRecord = record;
       return { state: job.state };
     }
     creditsHeld -= job.heldCredits;
     job.heldCredits = 0;
+    creditsSpent += spent;
     job.spentCredits = (job.spentCredits ?? 0) + spent;
     if (outcome === "overloaded") {
       if (job.attempts >= backoff.maxAttempts) {
@@ -147,14 +180,29 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     return { state: job.state };
   }
 
+  // observed: completed (succeeded), completed-failed, not-run, or unknown (keep holding).
   function reconcile(identity, { observed, usage = null }) {
     const job = get(identity, "uncertain");
-    if (!["completed", "not-run", "unknown"].includes(observed)) throw new Error(`unknown reconciliation ${observed}`);
+    if (!["completed", "completed-failed", "not-run", "unknown"].includes(observed)) throw new Error(`unknown reconciliation ${observed}`);
     if (observed === "unknown") return { state: job.state };
+    const spent = observed === "not-run" ? 0 : (usage?.credits ?? job.heldCredits);
     creditsHeld -= job.heldCredits;
-    job.spentCredits = (job.spentCredits ?? 0) + (observed === "not-run" ? 0 : (usage?.credits ?? job.heldCredits));
+    creditsSpent += spent;
+    job.spentCredits = (job.spentCredits ?? 0) + spent;
     job.heldCredits = 0;
-    job.state = observed === "completed" ? "succeeded" : "queued";
+    job.state = { completed: "succeeded", "completed-failed": "failed", "not-run": "queued" }[observed];
+    // The measurement follows what actually happened.
+    if (job.pendingRecord) job.pendingRecord.outcome = { completed: "success", "completed-failed": "failure", "not-run": "not-run" }[observed];
+    job.pendingRecord = null;
+    return { state: job.state };
+  }
+
+  // An explicit decision to try a parked job again, with a fresh backoff budget.
+  function resume(identity, { decidedBy }) {
+    if (!decidedBy) throw new Error("resuming a parked job needs an explicit decision");
+    if (closed) throw new Error("closed: no resume");
+    const job = get(identity, "parked");
+    Object.assign(job, { state: "queued", attempts: 0, notBefore: 0, resumedBy: decidedBy });
     return { state: job.state };
   }
 
@@ -169,7 +217,13 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   // Live capacity changed (headers, inventory). A reduction only slows new starts;
   // growth never adds authority beyond each task's own envelope and permits.
   function setCapacity(partial) {
-    limits = { ...limits, ...structuredClone(partial), models: { ...limits.models, ...(partial.models ?? {}) } };
+    const models = { ...limits.models };
+    for (const [modelId, update] of Object.entries(partial.models ?? {})) {
+      const merged = { ...models[modelId], ...update };
+      if (!Number.isFinite(merged.rpm) || !Number.isFinite(merged.tpm)) throw new Error(`capacity for ${modelId} needs both rpm and tpm`);
+      models[modelId] = merged;
+    }
+    limits = { ...limits, ...structuredClone(partial), models };
   }
 
   function cancel(identity) {
@@ -189,16 +243,20 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
       parked: all.filter((job) => job.state === "parked").length,
       peakSaturation: limits.executorSlots ? peakRunning / limits.executorSlots : null,
       queueDelayMs: delays.length ? { mean: Math.round(delays.reduce((sum, value) => sum + value, 0) / delays.length), max: Math.max(...delays) } : null,
-      retryWasteAttempts: finished.filter((item) => item.outcome !== "success").length,
+      retryWasteAttempts: finished.filter((item) => !["success", "uncertain", "not-run"].includes(item.outcome)).length,
       acceptedCompletions: successes.length,
       creditsHeld,
+      creditsSpent,
     };
   }
 
   return {
     submit,
     next,
+    launch,
+    unreserve,
     complete,
+    resume,
     reconcile,
     executorLost,
     setCapacity,
@@ -218,6 +276,9 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
 // throughput or latency improves with the quality gates unchanged.
 export function concurrencyDecision({ baseline, candidate }) {
   const reasons = [];
+  const fields = ["gatePassRate", "reviewPassRate", "retryWaste", "acceptedPerHour", "p50LatencyMs"];
+  const missing = fields.filter((key) => !Number.isFinite(baseline?.[key]) || !Number.isFinite(candidate?.[key]));
+  if (missing.length) return { adopt: false, reasons: [`unmeasured: ${missing.join(", ")}`] };
   if (candidate.gatePassRate < baseline.gatePassRate) reasons.push(`quality gate pass rate fell ${baseline.gatePassRate} -> ${candidate.gatePassRate}`);
   if (candidate.reviewPassRate < baseline.reviewPassRate) reasons.push("independent review pass rate fell");
   if (candidate.retryWaste > baseline.retryWaste * 1.2) reasons.push("retry waste rose more than 20%");
