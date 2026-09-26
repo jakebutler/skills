@@ -319,8 +319,8 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && compatibleLifecycle(existing, event));
     return candidates.length === 1 ? candidates[0] : null;
   };
-  const semanticDuplicate = (event, { inputHasExplicitDedupKey, inputIsSnapshot }) => {
-    if ((inputHasExplicitDedupKey && !inputIsSnapshot) || !["reservation", "settlement", "attempt", "provider-observation"].includes(event.kind)) return null;
+  const semanticDuplicate = (event) => {
+    if (!["reservation", "settlement", "attempt", "provider-observation"].includes(event.kind)) return null;
     const candidates = [...events.values()].filter((existing) => existing.kind === event.kind
       && existing.sessionId === event.sessionId
       && existing.taskId === event.taskId
@@ -330,6 +330,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && (![existing.request.model, event.request.model].every(Boolean) || existing.request.model === event.request.model)
       && (![existing.request.family, event.request.family].every(Boolean) || existing.request.family === event.request.family)
       && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
+      && [...lifecycleDedupAliases(existing)].some((alias) => lifecycleDedupAliases(event).has(alias))
       && (existing.details.settlementId === event.details.settlementId
         || existing.details.settlementId === null
         || event.details.settlementId === null));
@@ -354,11 +355,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       permitId: event.details.permitId ?? null,
     })))}`;
     const existing = events.get(event.dedupKey);
-    const inputIsObject = input && typeof input === "object";
-    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event, {
-      inputHasExplicitDedupKey: Boolean(inputIsObject && input.dedupKey),
-      inputIsSnapshot: Boolean(inputIsObject && input.schemaVersion === TELEMETRY_SCHEMA_VERSION && input.eventId && input.dedupKey),
-    });
+    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event);
     let storedKey = event.dedupKey;
     if (!duplicate) {
       const observation = observationMatch(event);
@@ -469,6 +466,24 @@ function sameLifecycleIdentity(left, right) {
     return Boolean(leftLegacy && rightLegacy && leftLegacy === rightLegacy);
   }
   return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
+}
+
+function lifecycleDedupAliases(event) {
+  const aliases = new Set();
+  const inferenceId = event.request.inferenceId;
+  const kind = ["provider-observation", "attempt"].includes(event.kind) ? "attempt" : event.kind;
+  const permit = event.details.permitId;
+  const permitAliases = typeof permit === "string"
+    ? [permit]
+    : permit?.kind === REDACTED_DETAIL_ID.kind && permit.legacyDigest
+      ? [`_invalid:${permit.legacyDigest}`, `invalid:${permit.legacyDigest}`]
+      : [];
+  if (inferenceId) {
+    aliases.add(`inference:${inferenceId}:${kind}`);
+    for (const value of permitAliases) aliases.add(`inference:${inferenceId}:${kind}:${value}`);
+  }
+  if (["reservation", "settlement", "attempt"].includes(event.kind)) for (const value of permitAliases) aliases.add(`${event.kind}:${value}`);
+  return aliases;
 }
 
 function compatibleLifecycle(reservation, settlement) {
