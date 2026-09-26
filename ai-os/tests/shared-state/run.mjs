@@ -315,7 +315,7 @@ const info = serverInfo("lab-local");
 assert.deepEqual(checkCompatibility(info), { ok: true, code: "compatible" });
 assert.equal(checkCompatibility({ ...info, supportedClientProtocols: { min: 2, max: 2 } }).code, "client-too-old");
 assert.equal(serverInfo(undefined).environment, "unset");
-assert.equal(API_VERSION, 1);
+assert.equal(API_VERSION, 2);
 assert.equal(SCHEMA_VERSION, 1);
 assert.deepEqual(SUPPORTED_CLIENT_PROTOCOLS, { min: 1, max: 1 });
 assert.ok(TASK_STATES.includes("needs-reconciliation") && ATTEMPT_STATES.includes("reconciled-not-run"));

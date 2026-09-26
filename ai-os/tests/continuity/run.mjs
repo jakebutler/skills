@@ -141,7 +141,8 @@ try {
     const scope = { projectId: "lab-demo", lab: null, audience: "participant" };
     const service = await startFakeConvex({ tokens: { c: "coord", w: "worker" }, grants: [{ subject: "coord", scope, roles: ["coordinator"] }, { subject: "worker", scope, roles: ["worker"] }], environment: "lab" });
     try {
-      const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => "c", workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true, subjects: { coordinator: "coord", worker: "worker" } });
+      let coordinatorToken = "c";
+      const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => coordinatorToken, workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true, subjects: { coordinator: "coord", worker: "worker" } });
       // A worker-stamped lesson would go out under the coordinator token: refused.
       const workerCache = openLocalCache(path.join(dir, "adapter-worker.db"), { writer: { subject: "worker", role: "worker" } });
       workerCache.enqueue("captureLesson", { scope, identity: "lesson-wrong-sender", status: "unverified", content: {}, evidence: {}, applicability: { paths: ["a"] }, evidenceAt: 1, idempotencyKey: "cap-wrong" });
@@ -151,7 +152,16 @@ try {
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
       assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
       assert.deepEqual(await state.lessonsFor({ scope }), [], "an unverified note is stored but not retrieved");
-      assert.deepEqual(state.principalFor("captureLesson"), { subject: "coord", role: "coordinator" }, "replay identity comes from the authenticated coordinator token");
+      const sender = await state.principalFor("captureLesson");
+      assert.deepEqual({ subject: sender.subject, role: sender.role }, { subject: "coord", role: "coordinator" }, "replay identity comes from the authenticated coordinator token");
+      assert.equal(typeof sender.invoke, "function");
+      const swapped = openLocalCache(path.join(dir, "adapter-swapped.db"), { writer: { subject: "coord", role: "coordinator" } });
+      swapped.enqueue("captureLesson", { scope, identity: "lesson-swapped", status: "unverified", content: {}, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-swapped" });
+      coordinatorToken = "w";
+      await assert.rejects(swapped.replay(state), /identity-mismatch|not coordinator:coord/);
+      coordinatorToken = "c";
+      assert.deepEqual(await swapped.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+      swapped.close();
       cache.close();
     } finally {
       await service.close();
@@ -292,7 +302,7 @@ try {
     // A checkpoint's own blockers become re-check items once shared state moved past it.
     const blockedCheckpoint = { ...bundle, records: { ...bundle.records, artifacts: bundle.records.artifacts.map((item) => item.kind === "checkpoint" ? { ...item, inline: JSON.stringify({ ...JSON.parse(item.inline), blockers: ["review found 2 issues"], uncertainEffects: [] }) } : item) } };
     const lastCheckpointAt = Math.max(...blockedCheckpoint.records.artifacts.filter((item) => item.kind === "checkpoint").map((item) => item.at));
-    const withEvents = (...kinds) => ({ ...blockedCheckpoint, records: { ...blockedCheckpoint.records, events: [...blockedCheckpoint.records.events, ...kinds.map((kind) => ({ kind, at: lastCheckpointAt + 1 }))] } });
+    const withEvents = (...kinds) => ({ ...blockedCheckpoint, records: { ...blockedCheckpoint.records, events: [...blockedCheckpoint.records.events, ...kinds.map((kind) => ({ kind, at: lastCheckpointAt + 1, ...(kind === "inspection-resolved" ? { data: { decision: "awaiting-review" } } : {}) }))] } });
     // A reopen (or any timestamp bump) does not resolve anything.
     assert.deepEqual(reconstructResume({ bundle: withEvents("reopened-for-repair"), artifactAvailable: () => true }).blockers, ["review found 2 issues"]);
     const moved = reconstructResume({ bundle: withEvents("reopened-for-repair", "finalized"), artifactAvailable: () => true });
@@ -309,6 +319,8 @@ try {
     assert.deepEqual(reconstructResume({ bundle: findingAfterCheckpoint, artifactAvailable: () => true }).blockers, ["review found 2 issues"], "a later finding does not clear the checkpoint blocker");
     const inspectionResolved = reconstructResume({ bundle: withEvents("inspection-resolved"), artifactAvailable: () => true });
     assert.deepEqual(inspectionResolved.blockers, [], "an inspection resolution after the checkpoint supersedes its blockers");
+    const inspectionReopened = reconstructResume({ bundle: { ...blockedCheckpoint, records: { ...blockedCheckpoint.records, events: [...blockedCheckpoint.records.events, { kind: "inspection-resolved", data: { decision: "reopen" }, at: lastCheckpointAt + 1 }] } }, artifactAvailable: () => true });
+    assert.deepEqual(inspectionReopened.blockers, ["review found 2 issues"], "reopening inspection does not clear unresolved blockers");
     // Uncertain attempts block, including after a restore that kept them in previousState.
     const uncertainBundle = { ...bundle, records: { ...bundle.records, attempts: [{ _id: "attempts:9", generation: 2, state: "restored", previousState: "entered-unknown" }, { _id: "attempts:10", generation: 3, state: "uncertain" }] } };
     const uncertain = reconstructResume({ bundle: uncertainBundle }).blockers.filter((blocker) => /uncertain attempt/.test(blocker));

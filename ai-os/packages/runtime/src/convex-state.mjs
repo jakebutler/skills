@@ -29,12 +29,12 @@ export function validateConvexUrl(url, { allowedHostSuffixes = [".convex.cloud"]
 
 function createPrincipalClient({ origin, token, fetchImpl, timeoutMs }) {
   if (typeof token !== "function") throw new SharedStateError("invalid-config", "token must be a host-held getter");
-  async function call(kind, path, args) {
+  async function call(kind, path, args, tokenValue = token()) {
     let response;
     try {
       response = await fetchImpl(`${origin}/api/${kind}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token()}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenValue}` },
         body: JSON.stringify({ path, args, format: "json" }),
         redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
@@ -54,9 +54,17 @@ function createPrincipalClient({ origin, token, fetchImpl, timeoutMs }) {
     const data = body.errorData ?? null;
     throw new SharedStateError(data?.code ?? "server-error", data?.message ?? body.errorMessage ?? `HTTP ${response.status}`, data);
   }
+  const bind = () => {
+    const tokenValue = token();
+    return {
+      query: (path, args = {}) => call("query", path, args, tokenValue),
+      mutation: (path, args = {}) => call("mutation", path, args, tokenValue),
+    };
+  };
   return {
     query: (path, args = {}) => call("query", path, args),
     mutation: (path, args = {}) => call("mutation", path, args),
+    bind,
   };
 }
 
@@ -120,9 +128,18 @@ export async function createConvexStateAdapter({
     markEntered: (args) => worker.mutation("state:markEntered", args),
     finalizeAttempt: (args) => worker.mutation("state:finalizeAttempt", args),
     releaseAttempt: (args) => worker.mutation("state:releaseAttempt", args),
-    principalFor: (operation) => {
+    principalFor: async (operation) => {
       const role = ["captureLesson", "lessonsFor", "recordArtifact", "recordReview", "createTask", "assignTask", "reopenForRepair", "reconcileAttempt", "exportTask"].includes(operation) ? "coordinator" : "worker";
-      return authenticatedSubjects[role] ? { subject: authenticatedSubjects[role], role } : null;
+      const client = role === "coordinator" ? coordinator : worker;
+      const bound = client.bind();
+      const identity = await bound.query("state:principal");
+      const subject = identity?.subject ?? null;
+      if (subjects[role] && subject !== subjects[role]) {
+        throw new SharedStateError("identity-mismatch", `${role} token authenticated as ${subject ?? "anonymous"}, expected the configured subject`);
+      }
+      if (!subject) return null;
+      const queryOperation = operation === "lessonsFor";
+      return { subject, role, invoke: (args) => (queryOperation ? bound.query : bound.mutation)(`state:${operation}`, args) };
     },
     // Last generation this client observed from the service (claims and reads).
     currentGeneration: () => generation,

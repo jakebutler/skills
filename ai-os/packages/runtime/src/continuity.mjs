@@ -20,10 +20,11 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
   const checkpointAt = checkpoints.at(-1)?.at ?? Infinity;
   const laterReviews = records.reviews.filter((review) => review.at > checkpointAt);
   const laterReviewFindings = laterReviews.some((review) => review.status === "findings" || review.findingsCount > 0);
+  const inspectionResolution = records.events.some((event) => event.kind === "inspection-resolved" && ["awaiting-review", "cancelled"].includes(event.data?.decision) && event.at > checkpointAt);
   const checkpointSuperseded =
     Boolean(latest) &&
     !laterReviewFindings &&
-    (records.events.some((event) => ["finalized", "reconciled", "inspection-resolved"].includes(event.kind) && event.at > checkpointAt) || laterReviews.some((review) => review.status === "no-findings" && review.findingsCount === 0));
+    (records.events.some((event) => ["finalized", "reconciled"].includes(event.kind) && event.at > checkpointAt) || inspectionResolution || laterReviews.some((review) => review.status === "no-findings" && review.findingsCount === 0));
   const findings = [];
   let currentHead = null;
   if (repoRoot && latest?.source?.headCommit) {

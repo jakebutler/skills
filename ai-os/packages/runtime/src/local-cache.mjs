@@ -50,13 +50,14 @@ export function openLocalCache(file, { writer = null } = {}) {
   // Replay in order. Accepted once (idempotency makes repeats safe); a conflict stops
   // replay for re-read; unknown outcomes stay pending for the next attempt.
   // The client must say which principal it sends each operation as
-  // (principalFor(operation) -> { subject, role }); anything but this handle's writer
-  // refuses the whole replay before sending, so a token swap cannot re-attribute writes.
+  // (principalFor(operation) -> { subject, role, invoke? }); anything but this handle's
+  // writer refuses the whole replay before sending. A service adapter may return an
+  // invoke function bound to the exact token used to authenticate that principal.
   async function replay(client) {
     if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
     for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending' AND principal = ?").all(writerKey).map((row) => row.operation))) {
       if (typeof client[operation] !== "function") throw new Error(`replay client cannot ${operation}; nothing was replayed`);
-      const sender = typeof client.principalFor === "function" ? client.principalFor(operation) : null;
+      const sender = typeof client.principalFor === "function" ? await client.principalFor(operation) : null;
       const senderKey = sender?.subject && sender?.role ? `${sender.role}:${sender.subject}` : null;
       if (senderKey !== writerKey) throw new Error(`replay client would send ${operation} as ${senderKey ?? "an undeclared principal"}, not ${writerKey}; nothing was replayed`);
     }
@@ -70,7 +71,9 @@ export function openLocalCache(file, { writer = null } = {}) {
     }
     for (const item of db.prepare("SELECT * FROM outbox WHERE state = 'pending' AND principal = ? ORDER BY seq").all(writerKey)) {
       try {
-        const result = await client[item.operation](JSON.parse(item.args));
+        const sender = typeof client.principalFor === "function" ? await client.principalFor(item.operation) : null;
+        const invoke = sender?.invoke ?? client[item.operation];
+        const result = await invoke(JSON.parse(item.args));
         // Newer shared evidence won while this lesson was queued: it was kept only as
         // history, so the owner must re-read and resolve before anything later replays.
         if (result?.outcome === "stale-kept-as-history") {

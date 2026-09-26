@@ -31,11 +31,11 @@ assert.ok(
   SUPPORTED_BACKEND_API.min <= backendContract.apiVersion && backendContract.apiVersion <= SUPPORTED_BACKEND_API.max,
   "the in-repo backend contract is inside the runtime's supported API range",
 );
-const client = (protocolVersion) => ({ protocolVersion, supportedBackendApi: { min: 1, max: 1 } });
+const client = (protocolVersion) => ({ protocolVersion, supportedBackendApi: { min: 2, max: 2 } });
 assert.equal(checkCompatibility(backendContract, client(0)).code, "client-too-old");
 assert.equal(checkCompatibility(backendContract, client(2)).code, "backend-too-old");
 assert.match(checkCompatibility(backendContract, client(2)).action, /Never reset shared data/);
-assert.equal(checkCompatibility({ ...backendContract, apiVersion: 2 }).code, "backend-api-unsupported");
+assert.equal(checkCompatibility({ ...backendContract, apiVersion: 1 }).code, "backend-api-unsupported");
 assert.equal(checkCompatibility(undefined).code, "backend-contract-unknown");
 for (const range of [{}, { min: 1 }, { max: 1 }, { min: "1", max: 1 }, { min: 2, max: 1 }]) {
   assert.equal(
@@ -44,7 +44,7 @@ for (const range of [{}, { min: 1 }, { max: 1 }, { min: "1", max: 1 }, { min: 2,
     `incomplete range ${JSON.stringify(range)} must not be compatible`,
   );
 }
-const widenedBackend = { ...backendContract, apiVersion: 1, supportedClientProtocols: { min: 1, max: 2 } };
+const widenedBackend = { ...backendContract, supportedClientProtocols: { min: 1, max: 2 } };
 assert.equal(checkCompatibility(widenedBackend).ok, true, "a backend that also accepts newer clients still serves protocol 1");
 
 // Package boundary: runtime source never reaches outside its own package.
