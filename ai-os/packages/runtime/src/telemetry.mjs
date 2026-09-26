@@ -367,14 +367,17 @@ function reconciliationKey(event) {
 function compatibleLifecycle(reservation, settlement) {
   const reservationInference = reservation.request.inferenceId;
   const settlementInference = settlement.request.inferenceId;
-  return !reservationInference || !settlementInference || reservationInference === settlementInference;
+  const reservationPermit = reservation.details.permitId;
+  const settlementPermit = settlement.details.permitId;
+  return (!reservationInference || !settlementInference || reservationInference === settlementInference)
+    && (!reservationPermit || !settlementPermit || reservationPermit === settlementPermit);
 }
 
-// Return the unique perfect matching for a bucket, if one exists. A greedy
-// pass is not sufficient here: wildcard inference IDs can require an
-// augmenting-path reassignment before the bucket becomes uniquely matchable.
-function uniqueBucketPairs(reservations, settlements) {
-  if (reservations.length !== settlements.length) return null;
+// Return edges that are present in every maximum matching for a bucket. A
+// greedy pass is not sufficient here: wildcard IDs can require an
+// augmenting-path reassignment, and partial buckets should preserve matches
+// that are already known without inventing matches for the remainder.
+function forcedBucketPairs(reservations, settlements) {
   const findMatching = (blockedReservation = -1, blockedSettlement = -1) => {
     const matchedSettlement = Array(settlements.length).fill(-1);
     const visit = (reservationIndex, seen) => {
@@ -389,17 +392,20 @@ function uniqueBucketPairs(reservations, settlements) {
       }
       return false;
     };
+    let size = 0;
     for (let reservationIndex = 0; reservationIndex < reservations.length; reservationIndex += 1) {
-      if (!visit(reservationIndex, Array(settlements.length).fill(false))) return null;
+      if (visit(reservationIndex, Array(settlements.length).fill(false))) size += 1;
     }
-    return matchedSettlement.map((reservationIndex, settlementIndex) => ({ reservationIndex, settlementIndex }));
+    return {
+      size,
+      pairs: matchedSettlement
+        .map((reservationIndex, settlementIndex) => ({ reservationIndex, settlementIndex }))
+        .filter(({ reservationIndex }) => reservationIndex !== -1),
+    };
   };
 
-  const pairs = findMatching();
-  if (!pairs) return null;
-  // A complete but ambiguous wildcard graph is not evidence of reconciliation.
-  for (const pair of pairs) if (findMatching(pair.reservationIndex, pair.settlementIndex)) return null;
-  return pairs;
+  const maximum = findMatching();
+  return maximum.pairs.filter((pair) => findMatching(pair.reservationIndex, pair.settlementIndex).size < maximum.size);
 }
 
 function reconciliation(events) {
@@ -430,7 +436,7 @@ function reconciliation(events) {
   for (const key of bucketKeys) {
     const bucketReservations = reservationBuckets.get(key) ?? [];
     const bucketSettlements = settlementBuckets.get(key) ?? [];
-    for (const { reservationIndex, settlementIndex } of uniqueBucketPairs(bucketReservations, bucketSettlements) ?? []) {
+    for (const { reservationIndex, settlementIndex } of forcedBucketPairs(bucketReservations, bucketSettlements)) {
       matchedReservations.add(bucketReservations[reservationIndex].eventId);
       matchedSettlements.add(bucketSettlements[settlementIndex].eventId);
     }
@@ -460,7 +466,7 @@ export function buildTelemetryReport(input) {
       const bucket = settlementIndex.get(key) ?? { missingInference: new Map(), byInference: new Map() };
       const inferenceId = settlement.request.inferenceId;
       const target = inferenceId ? (bucket.byInference.get(inferenceId) ?? new Map()) : bucket.missingInference;
-      target.set(settlement.eventId, settlement.outcome);
+      target.set(settlement.eventId, { outcome: settlement.outcome, settlement });
       if (inferenceId) bucket.byInference.set(inferenceId, target);
       settlementIndex.set(key, bucket);
     }
@@ -476,7 +482,9 @@ export function buildTelemetryReport(input) {
         : bucket.byInference.size === 1
           ? [...bucket.missingInference, ...[...bucket.byInference.values()][0]]
           : [...bucket.missingInference];
-      for (const [eventId, outcome] of candidates) matches.set(eventId, outcome);
+      for (const [eventId, candidate] of candidates) {
+        if (compatibleLifecycle(event, candidate.settlement)) matches.set(eventId, candidate.outcome);
+      }
     }
     if (matches.size === 1 && [...matches.values()][0]) return [...matches.values()][0];
     return event.outcome ?? null;

@@ -119,6 +119,25 @@ assert.equal(optionalSettlementOutcomes.report().attempts.succeeded, 1, "exact s
 assert.equal(optionalSettlementOutcomes.report().attempts.failed, 1, "remaining attempt receives the wildcard settlement outcome");
 assert.equal(optionalSettlementOutcomes.report().attempts.unknown, 0);
 
+const permitBoundReconciliation = createTelemetryLedger();
+permitBoundReconciliation.emit({ kind: "reservation", sessionId: "session-permit", taskId: "task-permit", attemptId: "attempt-permit", inferenceId: "A", details: { permitId: "permit-one" } });
+permitBoundReconciliation.emit({ kind: "reservation", sessionId: "session-permit", taskId: "task-permit", attemptId: "attempt-permit", details: { permitId: "permit-two" } });
+permitBoundReconciliation.emit({ kind: "settlement", sessionId: "session-permit", taskId: "task-permit", attemptId: "attempt-permit", details: { permitId: "permit-two" }, outcome: "success" });
+permitBoundReconciliation.emit({ kind: "settlement", sessionId: "session-permit", taskId: "task-permit", attemptId: "attempt-permit", inferenceId: "B", details: { permitId: "permit-one" }, outcome: "success" });
+const permitReport = permitBoundReconciliation.report();
+assert.equal(permitReport.reconciliation.reconciled, false, "different permits cannot be crossed by a shared attempt anchor");
+assert.equal(permitReport.reconciliation.unresolvedReservations.length, 1);
+assert.equal(permitReport.reconciliation.settlementsWithoutReservation.length, 1);
+
+const partialKnownMatch = createTelemetryLedger();
+partialKnownMatch.emit({ kind: "reservation", sessionId: "session-partial", taskId: "task-partial", attemptId: "attempt-partial", inferenceId: "A", details: { permitId: "permit-partial" } });
+partialKnownMatch.emit({ kind: "reservation", sessionId: "session-partial", taskId: "task-partial", attemptId: "attempt-partial", inferenceId: "B", details: { permitId: "permit-partial" } });
+partialKnownMatch.emit({ kind: "settlement", sessionId: "session-partial", taskId: "task-partial", attemptId: "attempt-partial", inferenceId: "A", details: { permitId: "permit-partial" }, outcome: "success" });
+const partialReport = partialKnownMatch.report();
+assert.equal(partialReport.reconciliation.reconciled, false);
+assert.equal(partialReport.reconciliation.unresolvedReservations.length, 1, "known partial matches remain accounted");
+assert.equal(partialReport.reconciliation.settlementsWithoutReservation.length, 0);
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
