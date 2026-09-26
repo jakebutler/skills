@@ -138,6 +138,23 @@ assert.equal(partialReport.reconciliation.reconciled, false);
 assert.equal(partialReport.reconciliation.unresolvedReservations.length, 1, "known partial matches remain accounted");
 assert.equal(partialReport.reconciliation.settlementsWithoutReservation.length, 0);
 
+const sameInferenceDifferentPermits = createTelemetryLedger();
+sameInferenceDifferentPermits.emit({ kind: "reservation", sessionId: "session-duplicate", taskId: "task-duplicate", attemptId: "attempt-duplicate", inferenceId: "I", details: { permitId: "permit-one" }, cost: { credits: 1 } });
+sameInferenceDifferentPermits.emit({ kind: "reservation", sessionId: "session-duplicate", taskId: "task-duplicate", attemptId: "attempt-duplicate", inferenceId: "I", details: { permitId: "permit-two" }, cost: { credits: 1 } });
+sameInferenceDifferentPermits.emit({ kind: "settlement", sessionId: "session-duplicate", taskId: "task-duplicate", attemptId: "attempt-duplicate", inferenceId: "I", details: { permitId: "permit-one" }, outcome: "success" });
+const duplicatePermitReport = sameInferenceDifferentPermits.report();
+assert.equal(duplicatePermitReport.reconciliation.reservations, 2, "permit identity prevents lifecycle deduplication");
+assert.equal(duplicatePermitReport.reconciliation.reconciled, false);
+assert.equal(duplicatePermitReport.reconciliation.unresolvedReservations.length, 1);
+
+const invalidPermitIdentity = createTelemetryLedger();
+invalidPermitIdentity.emit({ kind: "attempt", sessionId: "session-invalid", taskId: "task-invalid", attemptId: "attempt-invalid", inferenceId: "inference-invalid", details: { permitId: "A".repeat(129) } });
+invalidPermitIdentity.emit({ kind: "reservation", sessionId: "session-invalid", taskId: "task-invalid", attemptId: "attempt-invalid", inferenceId: "inference-invalid", details: { permitId: "A".repeat(129) } });
+invalidPermitIdentity.emit({ kind: "settlement", sessionId: "session-invalid", taskId: "task-invalid", attemptId: "attempt-invalid", inferenceId: "inference-invalid", details: { permitId: "B".repeat(129) }, outcome: "success" });
+const invalidPermitReport = invalidPermitIdentity.report();
+assert.equal(invalidPermitReport.reconciliation.reconciled, false, "invalid permit IDs remain identity-bound after redaction");
+assert.equal(invalidPermitReport.attempts.unknown, 1, "an invalid permit cannot inherit another settlement outcome");
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
