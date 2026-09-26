@@ -122,18 +122,20 @@ try {
     oldRoleDb.exec("CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
     oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'conflict', 'stale-revision: old cache', 1)").run("old-lesson", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson" }));
     oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'quarantined', 'wrong-role: captureLesson requires a coordinator writer principal', 2)").run("old-lesson-7705", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson-7705" }));
-    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 3)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'quarantined-wrong-role', 'wrong-role: captureLesson requires a coordinator writer principal', 3)").run("old-lesson-b88", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson-b88" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 4)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
     oldRoleDb.close();
     const upgradedRoleCache = openLocalCache(oldRoleFile, { writer: { subject: "worker@machine-1", role: "worker" } });
     assert.equal(upgradedRoleCache.outbox()[0].state, "quarantined-wrong-role");
     assert.deepEqual(upgradedRoleCache.wrongRoleQuarantined()[0].args, { idempotencyKey: "old-lesson" });
-    assert.equal(upgradedRoleCache.wrongRoleQuarantined().find((item) => item.idempotency_key === "old-lesson-7705").quarantine_origin, "unknown");
+    assert.equal(upgradedRoleCache.wrongRoleQuarantined().find((item) => item.idempotency_key === "old-lesson-7705").quarantine_origin, "pending");
+    assert.equal(upgradedRoleCache.wrongRoleQuarantined().find((item) => item.idempotency_key === "old-lesson-b88").quarantine_origin, "unknown");
     const replayed = [];
     const roleClient = {
       principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: roleClient[operation] }),
       finalizeAttempt: async (args) => { replayed.push(args.idempotencyKey); return { accepted: true }; },
     };
-    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 2, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 3, conflicts: [], pending: 0 });
     assert.equal(upgradedRoleCache.wrongRoleQuarantined()[0].quarantine_original_error, "stale-revision: old cache");
     assert.deepEqual(replayed, ["new-finalize"]);
     upgradedRoleCache.close();

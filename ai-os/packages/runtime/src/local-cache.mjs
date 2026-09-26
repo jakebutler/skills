@@ -34,10 +34,14 @@ export function openLocalCache(file, { writer = null } = {}) {
     CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
     CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, quarantine_origin TEXT, quarantine_original_error TEXT, created_at INTEGER NOT NULL);
   `);
-  // Version 7705 briefly used the generic quarantined state. Promote those
-  // rows idempotently, retaining the already-recorded wrong-role error while
-  // marking that the original state/error are no longer recoverable.
-  db.prepare("UPDATE outbox SET state = 'quarantined-wrong-role', quarantine_origin = COALESCE(quarantine_origin, 'unknown') WHERE state = 'quarantined' AND error LIKE 'wrong-role:%'").run();
+  // Version 7705 briefly used the generic quarantined state for rows that were
+  // pending before migration. Promote those rows idempotently and retain the
+  // already-recorded wrong-role error; the origin is known to be pending.
+  db.prepare("UPDATE outbox SET state = 'quarantined-wrong-role', quarantine_origin = COALESCE(quarantine_origin, 'pending') WHERE state = 'quarantined' AND error LIKE 'wrong-role:%'").run();
+  // Version b88 used the final state before provenance columns existed. Its
+  // overwritten origin/error cannot be reconstructed, so make that uncertainty
+  // explicit rather than leaving a misleading null.
+  db.prepare("UPDATE outbox SET quarantine_origin = 'unknown' WHERE state = 'quarantined-wrong-role' AND quarantine_origin IS NULL").run();
   // A pre-role-enforcement cache may contain a pending row that this principal
   // could never send. Preserve it as quarantine evidence so it cannot block
   // valid later rows or be replayed under the wrong role.
