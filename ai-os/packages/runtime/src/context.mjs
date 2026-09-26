@@ -22,10 +22,10 @@ const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 function importAliases(lines) {
   const aliases = new Map();
   const source = lines.join("\n");
-  for (const match of source.matchAll(/import\s*\{([^}]+)\}\s*from\s*["'][^"']+["']/g)) {
+  for (const match of source.matchAll(/(?:^|[\r\n])\s*import\s*\{([^}]+)\}\s*from\s*["'][^"']+["']/gm)) {
     for (const item of match[1].split(",")) {
       const [imported, local] = item.trim().split(/\s+as\s+/i).map((value) => value.trim()).filter(Boolean);
-      if (imported && local) aliases.set(local, imported);
+      if (imported && local && !aliases.has(local)) aliases.set(local, imported);
     }
   }
   return aliases;

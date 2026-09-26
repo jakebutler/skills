@@ -21,6 +21,7 @@ try {
   fs.writeFileSync(path.join(repo, "src/latin1.mjs"), Buffer.concat([Buffer.from("// caf"), Buffer.from([0xe9]), Buffer.from("\nexport const cafe = 1;\n")]));
   write("scripts/import.mjs", ["import { slugify } from \"../src/slug.mjs\";", "export function importRow(row) {", "  return { ...row, slug: slugify(row.title) };", "}", ""].join("\n"));
   write("scripts/alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function aliasRow(row) {", "  return makeSlug(row.title);", "}", ""].join("\n"));
+  write("scripts/comment-alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function commentAliasRow(row) {", "  return makeSlug(row.title);", "}", "// import { unrelated as makeSlug } from \"../src/other.mjs\";", ""].join("\n"));
   git("init", "-q");
   git("config", "user.email", "t@example.invalid");
   git("config", "user.name", "t");
@@ -31,6 +32,7 @@ try {
   const index = indexSnapshot({ repoRoot: repo, tree, scope: taskScope });
   const wider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/import.mjs" }] });
   const aliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/alias.mjs" }] });
+  const commentAliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/comment-alias.mjs" }] });
   assert.deepEqual(index.errors, []);
   assert.throws(() => indexSnapshot({ repoRoot: repo, tree: "HEAD", scope: taskScope }), /git tree id/);
   const symbols = index.chunks.map((chunk) => chunk.symbol);
@@ -135,6 +137,9 @@ try {
   const aliased = assembleContext({ ...base, pinned: ["slugify"], wider: aliasWider });
   assert.equal(aliased.status, "needs-expansion");
   assert.deepEqual(aliased.expansionRequests.map((request) => request.path), ["scripts/alias.mjs"]);
+  const commentAliased = assembleContext({ ...base, pinned: ["slugify"], wider: commentAliasWider });
+  assert.equal(commentAliased.status, "needs-expansion");
+  assert.deepEqual(commentAliased.expansionRequests.map((request) => request.path), ["scripts/comment-alias.mjs"]);
 
   // Mandatory and critical content never gets truncated to fit: decompose instead.
   const tiny = assembleContext({ ...base, pinned: ["slugify"], budgetTokens: 40 });
