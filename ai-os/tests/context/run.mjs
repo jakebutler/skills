@@ -20,6 +20,7 @@ try {
   write(".env", "API_KEY=not-a-real-key\n");
   fs.writeFileSync(path.join(repo, "src/latin1.mjs"), Buffer.concat([Buffer.from("// caf"), Buffer.from([0xe9]), Buffer.from("\nexport const cafe = 1;\n")]));
   write("scripts/import.mjs", ["import { slugify } from \"../src/slug.mjs\";", "export function importRow(row) {", "  return { ...row, slug: slugify(row.title) };", "}", ""].join("\n"));
+  write("scripts/alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function aliasRow(row) {", "  return makeSlug(row.title);", "}", ""].join("\n"));
   git("init", "-q");
   git("config", "user.email", "t@example.invalid");
   git("config", "user.name", "t");
@@ -29,6 +30,7 @@ try {
   const taskScope = [{ path: "src/slug.mjs" }, { path: "src/articles.mjs" }, { path: "src/report.mjs" }];
   const index = indexSnapshot({ repoRoot: repo, tree, scope: taskScope });
   const wider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/import.mjs" }] });
+  const aliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/alias.mjs" }] });
   assert.deepEqual(index.errors, []);
   assert.throws(() => indexSnapshot({ repoRoot: repo, tree: "HEAD", scope: taskScope }), /git tree id/);
   const symbols = index.chunks.map((chunk) => chunk.symbol);
@@ -130,6 +132,9 @@ try {
   const granted = assembleContext({ ...base, pinned: ["slugify"], wider, expansions: ["scripts/import.mjs"] });
   assert.equal(granted.status, "ready");
   assert.ok(granted.taskContext.some((item) => item.id.startsWith("scripts/import.mjs") && item.reason === "critical-caller"));
+  const aliased = assembleContext({ ...base, pinned: ["slugify"], wider: aliasWider });
+  assert.equal(aliased.status, "needs-expansion");
+  assert.deepEqual(aliased.expansionRequests.map((request) => request.path), ["scripts/alias.mjs"]);
 
   // Mandatory and critical content never gets truncated to fit: decompose instead.
   const tiny = assembleContext({ ...base, pinned: ["slugify"], budgetTokens: 40 });
@@ -236,6 +241,7 @@ try {
   assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.6 } }).activate, true);
   assert.equal(contextActivationDecision({ baseline: { ...arm, costUsd: null }, candidate: { ...arm, costUsd: 0.6 } }).activate, false);
   assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, successes: undefined } }).activate, false);
+  assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, successes: 13 } }).activate, false);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, criticalOmissions: 2 } }).reasons.join(), /critical omissions rose/);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, successes: 9 } }).reasons.join(), /task success fell/);
   assert.match(contextActivationDecision({ baseline: { ...arm, cases: 4 }, candidate: { ...arm, cases: 4, costUsd: 0.5 } }).reasons.join(), /frozen cases/);

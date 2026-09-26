@@ -19,6 +19,18 @@ const KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "function", "
 const RAW_ARTIFACT_KINDS = new Set(["source-snapshot", "check-log", "patch", "retrieval"]);
 const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 
+function importAliases(lines) {
+  const aliases = new Map();
+  const source = lines.join("\n");
+  for (const match of source.matchAll(/import\s*\{([^}]+)\}\s*from\s*["'][^"']+["']/g)) {
+    for (const item of match[1].split(",")) {
+      const [imported, local] = item.trim().split(/\s+as\s+/i).map((value) => value.trim()).filter(Boolean);
+      if (imported && local) aliases.set(local, imported);
+    }
+  }
+  return aliases;
+}
+
 const tokensOf = (text) => [...new Set(String(text).toLowerCase().match(/[a-z0-9_]+/g) ?? [])].filter((word) => word.length >= 3);
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
 
@@ -81,6 +93,7 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
       continue;
     }
     const starts = [];
+    const aliases = importAliases(file.lines);
     for (let index = file.startLine - 1; index < file.endLine; index += 1) {
       const match = DECLARATION.exec(file.lines[index]);
       if (match && !/^\s/.test(file.lines[index])) starts.push({ line: index + 1, symbol: match[1] });
@@ -90,7 +103,7 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
       const endLine = (starts[position + 1]?.line ?? file.endLine + 1) - 1;
       const text = file.lines.slice(start.line - 1, endLine).join("\n");
       if (!text.trim()) return;
-      const references = [...new Set([...text.matchAll(CALL)].map((match) => match[1]).filter((name) => !KEYWORDS.has(name) && name !== start.symbol))];
+      const references = [...new Set([...text.matchAll(CALL)].map((match) => aliases.get(match[1]) ?? match[1]).filter((name) => !KEYWORDS.has(name) && name !== start.symbol))];
       const rawHash = sha256(rawLineRange(bytes, start.line, endLine));
       const chunkIdentity = sha256(JSON.stringify({ tree, fileHash: file.fileHash, rawHash, path: file.path, startLine: start.line, endLine }));
       chunks.push({ id: `${file.path}#L${start.line}-L${endLine}@${chunkIdentity.slice(0, 12)}`, kind: "source", path: file.path, startLine: start.line, endLine, symbol: start.symbol, text, fileHash: file.fileHash, tree, references });
@@ -335,6 +348,8 @@ export function contextActivationDecision({ baseline, candidate, minCases = 10 }
     for (const field of ["cases", "successes", "criticalOmissions"]) {
       if (!Number.isSafeInteger(arm?.[field]) || arm[field] < 0) reasons.push(`${label} ${field} measurement missing or invalid`);
     }
+    if (Number.isSafeInteger(arm?.cases) && Number.isSafeInteger(arm?.successes) && arm.successes > arm.cases) reasons.push(`${label} successes exceed cases`);
+    if (Number.isSafeInteger(arm?.cases) && Number.isSafeInteger(arm?.criticalOmissions) && arm.criticalOmissions > arm.cases) reasons.push(`${label} critical omissions exceed cases`);
   }
   if (!Number.isFinite(baseline?.costUsd)) reasons.push("baseline cost measurement missing");
   if (!Number.isFinite(candidate?.costUsd)) reasons.push("candidate cost measurement missing");
