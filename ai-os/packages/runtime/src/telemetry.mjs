@@ -269,6 +269,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     duplicateReports: Number.isInteger(value.duplicateReports) && value.duplicateReports >= 0 ? value.duplicateReports : 0,
     reportedSources: normalizedReportedSources(value.reportedSources, normalizedSource),
   };
+  Object.defineProperty(normalized, "dedupKeyExplicit", { value: Boolean(value.dedupKey), enumerable: false, writable: true, configurable: true });
   const integrity = normalizedIntegrity(value.integrity);
   if (integrity) normalized.integrity = integrity;
   return normalized;
@@ -298,6 +299,7 @@ function mergeEvent(left, right) {
   merged.reportedSources = [...new Map([...left.reportedSources, ...right.reportedSources].map((item) => [`${item.kind}:${item.name}:${item.version}`, item])).values()];
   const allConflicts = [...new Set([...(left.integrity?.conflicts ?? []), ...(right.integrity?.conflicts ?? []), ...conflicts])];
   if (allConflicts.length) merged.integrity = { conflicts: allConflicts };
+  Object.defineProperty(merged, "dedupKeyExplicit", { value: Boolean(left.dedupKeyExplicit || right.dedupKeyExplicit), enumerable: false, writable: true, configurable: true });
   return merged;
 }
 
@@ -330,6 +332,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && (![existing.request.model, event.request.model].every(Boolean) || existing.request.model === event.request.model)
       && (![existing.request.family, event.request.family].every(Boolean) || existing.request.family === event.request.family)
       && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
+      && !(existing.dedupKeyExplicit && event.dedupKeyExplicit)
       && ((lifecycleDedupAliases(existing).has(event.dedupKey) || lifecycleDedupAliases(event).has(existing.dedupKey))
         || (Boolean(existing.attemptId || existing.request.inferenceId || existing.details.permitId || existing.details.settlementId)
           && Boolean(event.attemptId || event.request.inferenceId || event.details.permitId || event.details.settlementId)
@@ -483,6 +486,7 @@ function lifecycleDedupAliases(event) {
       ? [`_invalid:${permit.legacyDigest}`, `invalid:${permit.legacyDigest}`]
       : [];
   if (inferenceId) {
+    aliases.add(`inference:${inferenceId}`);
     aliases.add(`inference:${inferenceId}:${kind}`);
     for (const value of permitAliases) aliases.add(`inference:${inferenceId}:${kind}:${value}`);
   }
