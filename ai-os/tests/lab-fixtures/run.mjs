@@ -48,4 +48,7 @@ try {
 }
 const missing = summary.filter((line) => line.endsWith("missing"));
 assert.deepEqual(missing, [], "every declared fixture task exists");
+// Required evaluator tooling that is absent makes the check incomplete, not green.
+const notRun = summary.filter((line) => line.includes("NOT RUN"));
+assert.deepEqual(notRun, [], "install lab/evaluator-tools (npm ci --prefix lab/evaluator-tools) so every fixture runs");
 console.log(`lab fixtures: ${summary.join("; ")}`);

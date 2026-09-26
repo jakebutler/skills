@@ -195,6 +195,7 @@ export function evaluate(loadedTask, submission, { root = os.tmpdir(), keep = fa
           NO_PROXY: "*",
           // Evaluator-only tooling (e.g. a browser driver) lives outside the candidate tree.
           ...(task.manifest.evaluatorTools?.length ? { AI_OS_EVAL_TOOLS: path.resolve(import.meta.dirname, "evaluator-tools/node_modules") } : {}),
+          ...(task.manifest.evaluatorTools?.length && process.env.AI_OS_CHROME_CHANNEL ? { AI_OS_CHROME_CHANNEL: process.env.AI_OS_CHROME_CHANNEL } : {}),
         },
         maxBuffer: 16 * 1024 * 1024,
       });

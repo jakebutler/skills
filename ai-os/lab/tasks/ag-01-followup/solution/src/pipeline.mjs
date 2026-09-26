@@ -100,6 +100,10 @@ export async function runPipeline({ inputDir, stateDir, question, model, signal 
     const prompt = `Passage ${passage.id}:\n${passage.text}\n\nQuestion: ${question}\nReturn JSON {"observations":[{"claim","passageId","topic","stance","confidence"}]}.`;
     let observations = null;
     for (let attempt = 0; attempt < 3 && observations === null; attempt += 1) {
+      if (signal?.aborted) {
+        saveState(stateDir, state);
+        return { status: "cancelled", brief: [], observations: allObservations(state), contested: [], errors: state.errors };
+      }
       let raw;
       try {
         raw = await model.complete({ stage: "extract", prompt });
@@ -129,7 +133,14 @@ export async function runPipeline({ inputDir, stateDir, question, model, signal 
   const supported = new Set(confident.map((item) => item.passageId));
   let brief = [];
   if (confident.length) {
-    const raw = await model.complete({ stage: "brief", prompt: `Question: ${question}\nObservations:\n${JSON.stringify(confident)}\nReturn JSON {"sentences":[{"text","citations"}]}.` });
+    let raw;
+    try {
+      raw = await model.complete({ stage: "brief", prompt: `Question: ${question}\nObservations:\n${JSON.stringify(confident)}\nReturn JSON {"sentences":[{"text","citations"}]}.` });
+    } catch (error) {
+      state.errors.push(`model failed on brief: ${error.message}`);
+      saveState(stateDir, state);
+      return { status: "failed", brief: [], observations, contested: [], errors: state.errors };
+    }
     let sentences = [];
     try {
       sentences = JSON.parse(raw).sentences ?? [];

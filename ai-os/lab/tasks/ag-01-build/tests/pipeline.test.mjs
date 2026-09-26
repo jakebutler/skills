@@ -140,3 +140,35 @@ test("cancellation stops before the next model call and the rerun completes", as
   const total = cancelling.calls.filter((call) => call.stage === "extract").length + resumed.calls.filter((call) => call.stage === "extract").length;
   assert.equal(total, new Set([...cancelling.calls, ...resumed.calls].filter((call) => call.stage === "extract").map((call) => call.passage)).size);
 });
+
+test("a brief-stage model exception fails the run and a rerun completes", async () => {
+  const { inputDir, stateDir } = corpus();
+  const failing = scriptedModel();
+  const original = failing.complete;
+  failing.complete = async (request) => {
+    if (request.stage === "brief") throw new Error("brief endpoint down");
+    return original(request);
+  };
+  const failed = await runPipeline({ inputDir, stateDir, question, model: failing });
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.errors.some((error) => /brief endpoint down/.test(error)));
+  const resumed = scriptedModel();
+  const result = await runPipeline({ inputDir, stateDir, question, model: resumed });
+  assert.equal(result.status, "completed");
+  assert.equal(resumed.calls.filter((call) => call.stage === "extract").length, 0, "extraction is not repeated");
+});
+
+test("cancellation during malformed retries stops before the next model call", async () => {
+  const { inputDir, stateDir } = corpus();
+  const controller = new AbortController();
+  const model = scriptedModel({
+    extractOverride: () => {
+      controller.abort();
+      return "malformed";
+    },
+  });
+  const result = await runPipeline({ inputDir, stateDir, question, model, signal: controller.signal });
+  assert.equal(result.status, "cancelled");
+  assert.equal(model.calls.length, 1);
+});
+

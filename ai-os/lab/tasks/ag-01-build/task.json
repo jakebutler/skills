@@ -20,7 +20,7 @@
         ".eval/**/*.test.mjs"
       ],
       "timeoutMs": 60000,
-      "minTests": 7,
+      "minTests": 9,
       "countPattern": "^# tests (\\d+)"
     }
   ],
