@@ -34,15 +34,20 @@ describe("shared state on the Convex runtime mock", () => {
     await expect(other.mutation("state:createTask", { scope: scopeA, title: "x", idempotencyKey: "k2" })).rejects.toThrow(/forbidden/);
   });
 
-  test("claims fence successors, late results are quarantined, replays are stable", async () => {
+  test("claims need assignment, lapsed entered work needs reconciliation, late results are quarantined", async () => {
     const { coord, wa, wb } = await setup();
     const { taskId } = await coord.mutation("state:createTask", { scope: scopeA, title: "api", idempotencyKey: "k1" });
-    const first = await wa.mutation("state:claimTask", { taskId, expectedRevision: 1, sessionId: "sa", leaseMs: 50, idempotencyKey: "c1" });
-    await expect(wb.mutation("state:claimTask", { taskId, expectedRevision: 1, sessionId: "sb", leaseMs: 60000, idempotencyKey: "c2" })).rejects.toThrow(/stale-revision/);
+    await expect(wa.mutation("state:claimTask", { taskId, expectedRevision: 1, sessionId: "sa", leaseMs: 50, idempotencyKey: "c0" })).rejects.toThrow(/forbidden/);
+    const assigned = await coord.mutation("state:assignTask", { taskId, subject: token("wa"), sessionId: "sa" });
+    await expect(wb.mutation("state:claimTask", { taskId, expectedRevision: assigned.revision, sessionId: "sa", leaseMs: 60000, idempotencyKey: "c2" })).rejects.toThrow(/forbidden/);
+    const first = await wa.mutation("state:claimTask", { taskId, expectedRevision: assigned.revision, sessionId: "sa", leaseMs: 50, idempotencyKey: "c1" });
     await wa.mutation("state:markEntered", { attemptId: first.attemptId, generation: 1, effect: { kind: "do-chat" }, idempotencyKey: "e1" });
     await new Promise((resolve) => setTimeout(resolve, 80));
-    const task = await wb.query("state:getTask", { taskId });
-    const second = await wb.mutation("state:claimTask", { taskId, expectedRevision: task.revision, sessionId: "sb", leaseMs: 60000, idempotencyKey: "c3" });
+    const blocked = await wa.mutation("state:claimTask", { taskId, expectedRevision: first.revision, sessionId: "sa", leaseMs: 60000, idempotencyKey: "c1b" });
+    expect(blocked.blocked).toBe("needs-reconciliation");
+    await coord.mutation("state:reconcileAttempt", { attemptId: first.attemptId, observed: "not-run", evidence: "provider log: no completion", idempotencyKey: "r1" });
+    const reassigned = await coord.mutation("state:assignTask", { taskId, subject: token("wb"), sessionId: "sb" });
+    const second = await wb.mutation("state:claimTask", { taskId, expectedRevision: reassigned.revision, sessionId: "sb", leaseMs: 60000, idempotencyKey: "c3" });
     expect(second.generation).toBe(2);
     const late = await wa.mutation("state:finalizeAttempt", { attemptId: first.attemptId, generation: 1, outcome: "succeeded", result: {}, idempotencyKey: "f1" });
     expect(late.accepted).toBe(false);
@@ -52,18 +57,23 @@ describe("shared state on the Convex runtime mock", () => {
     expect(await wb.mutation("state:finalizeAttempt", args)).toEqual(done);
     await expect(wb.mutation("state:finalizeAttempt", { ...args, outcome: "failed" })).rejects.toThrow(/idempotency-mismatch/);
     const events = await wa.query("state:taskEvents", { taskId });
-    expect(events.map((event) => event.kind)).toEqual(expect.arrayContaining(["claimed", "entered", "quarantined", "finalized"]));
+    expect(events.map((event) => event.kind)).toEqual(expect.arrayContaining(["assigned", "claimed", "entered", "needs-reconciliation", "reconciled", "quarantined", "finalized"]));
+    const lateArtifact = await wa.mutation("state:recordArtifact", { taskId, attemptId: first.attemptId, generation: 1, kind: "log", sha256: "d".repeat(64), bytes: 1, inline: "late" });
+    expect(lateArtifact.accepted).toBe(false);
   });
 
   test("export and restore keep history without authority", async () => {
     const { coord, wa, other } = await setup();
     const { taskId } = await coord.mutation("state:createTask", { scope: scopeA, title: "api", idempotencyKey: "k1" });
-    await wa.mutation("state:claimTask", { taskId, expectedRevision: 1, sessionId: "sa", leaseMs: 60000, idempotencyKey: "c1" });
+    const assigned = await coord.mutation("state:assignTask", { taskId, subject: token("wa"), sessionId: "sa" });
+    await wa.mutation("state:claimTask", { taskId, expectedRevision: assigned.revision, sessionId: "sa", leaseMs: 60000, idempotencyKey: "c1" });
     const bundle = await coord.query("state:exportTask", { taskId });
+    bundle.task.state = "done";
     await expect(other.mutation("state:restoreTask", { bundle })).rejects.toThrow(/forbidden/);
     const { taskId: restored } = await coord.mutation("state:restoreTask", { bundle });
     const task = await coord.query("state:getTask", { taskId: restored });
     expect(task.ownerAttemptId).toBeNull();
+    expect(task.state).toBe("restored");
     const again = await coord.query("state:exportTask", { taskId: restored });
     expect(again.records.attempts.every((attempt) => attempt.state === "restored")).toBe(true);
   });
@@ -74,5 +84,8 @@ describe("shared state on the Convex runtime mock", () => {
     await expect(
       coord.mutation("state:recordArtifact", { taskId, kind: "log", sha256: "c".repeat(64), bytes: 5, inline: "sk-abcdefghijklmnop" }),
     ).rejects.toThrow(/credential-detected/);
+    await expect(
+      coord.mutation("state:recordArtifact", { taskId, kind: "log", sha256: "c".repeat(64), bytes: 5, uri: "s3://bucket/sk-abcdefghijklmnop" }),
+    ).rejects.toThrow(/invalid-request/);
   });
 });

@@ -33,6 +33,14 @@ export const createTask = mutation({
 });
 export const getTask = query({ args: { taskId: v.string() }, handler: guarded((ctx, args, principal) => core.getTask(ctx.db, principal, args.taskId)) });
 export const taskEvents = query({ args: { taskId: v.string() }, handler: guarded((ctx, args, principal) => core.taskEvents(ctx.db, principal, args.taskId)) });
+export const assignTask = mutation({
+  args: { taskId: v.string(), subject: v.string(), sessionId: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.assignTask(ctx.db, principal, { ...args, now })),
+});
+export const reconcileAttempt = mutation({
+  args: { attemptId: v.string(), observed: v.string(), evidence: v.string(), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.reconcileAttempt(ctx.db, principal, { ...args, now })),
+});
 export const claimTask = mutation({
   args: { taskId: v.string(), expectedRevision: v.number(), sessionId: v.string(), role: v.optional(v.string()), leaseMs: v.number(), identities: v.optional(v.any()), idempotencyKey: v.string() },
   handler: guarded((ctx, args, principal, now) => core.claimTask(ctx.db, principal, { ...args, now })),
@@ -54,7 +62,16 @@ export const releaseAttempt = mutation({
   handler: guarded((ctx, args, principal, now) => core.releaseAttempt(ctx.db, principal, { ...args, now })),
 });
 export const recordArtifact = mutation({
-  args: { taskId: v.string(), kind: v.string(), sha256: v.string(), bytes: v.number(), inline: v.optional(v.union(v.null(), v.string())), uri: v.optional(v.union(v.null(), v.string())) },
+  args: {
+    taskId: v.string(),
+    attemptId: v.optional(v.union(v.null(), v.string())),
+    generation: v.optional(v.union(v.null(), v.number())),
+    kind: v.string(),
+    sha256: v.string(),
+    bytes: v.number(),
+    inline: v.optional(v.union(v.null(), v.string())),
+    uri: v.optional(v.union(v.null(), v.string())),
+  },
   handler: guarded((ctx, args, principal, now) => core.recordArtifact(ctx.db, principal, { inline: null, uri: null, ...args, now })),
 });
 export const recordDecision = mutation({

@@ -15,7 +15,16 @@ export const API_VERSION = 1;
 export const SCHEMA_VERSION = 1;
 export const SUPPORTED_CLIENT_PROTOCOLS = Object.freeze({ min: 1, max: 1 });
 
-export const TASK_STATES = Object.freeze(["open", "claimed", "awaiting-review", "done", "blocked", "cancelled"]);
+export const TASK_STATES = Object.freeze([
+  "open",
+  "claimed",
+  "needs-reconciliation", // an entered attempt lapsed; its effects must be reconciled first
+  "awaiting-review",
+  "done",
+  "blocked",
+  "cancelled",
+  "restored", // imported history; not authoritative until a coordinator re-establishes it
+]);
 export const ATTEMPT_STATES = Object.freeze([
   "reserved", // claimed, nothing dispatched yet (unentered)
   "entered-unknown", // dispatched; outcome unknown until reported or reconciled
@@ -25,6 +34,8 @@ export const ATTEMPT_STATES = Object.freeze([
   "abandoned", // lease lapsed before dispatch; nothing ran
   "cancelled",
   "restored", // imported history; never accepting
+  "reconciled-completed",
+  "reconciled-not-run",
 ]);
 export const AUDIENCES = Object.freeze(["participant", "evaluator"]);
 export const MAX_INLINE_ARTIFACT_BYTES = 64 * 1024;
@@ -41,12 +52,13 @@ const SECRET_PATTERN = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{8,
 
 // ---- scope ----
 
+// Components are percent-encoded, so separators inside ids cannot collide.
 export function scopeKey({ projectId, lab = null, audience = "participant" }) {
   if (!projectId) throw new StateError("invalid-scope", "projectId is required");
   if (!AUDIENCES.includes(audience)) throw new StateError("invalid-scope", `unknown audience ${audience}`);
-  const labPart = lab ? `${lab.campaign}/${lab.arm}/${lab.trial}` : "-";
   if (lab && (!lab.campaign || !lab.arm || !lab.trial)) throw new StateError("invalid-scope", "lab scope needs campaign, arm and trial");
-  return `${projectId}|${labPart}|${audience}`;
+  const parts = [projectId, ...(lab ? [lab.campaign, lab.arm, lab.trial] : ["-", "-", "-"]), audience];
+  return parts.map((part) => encodeURIComponent(String(part))).join("|");
 }
 
 export async function requireScope(db, principal, scope, role) {
@@ -151,6 +163,29 @@ export async function getTask(db, principal, taskId) {
   return loadScoped(db, principal, "tasks", taskId, null);
 }
 
+// The coordinator names which worker session may claim a task; a session id alone
+// supplied by a worker is not authority.
+export async function assignTask(db, principal, { taskId, subject, sessionId, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  if (!subject || !sessionId) throw new StateError("invalid-request", "assignment needs a subject and session");
+  const grant = await db
+    .query("grants")
+    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", task.scopeKey))
+    .unique();
+  if (!grant || grant.revoked || !grant.roles.includes("worker")) throw new StateError("forbidden", "assignee lacks a worker grant for this scope");
+  await db.patch(taskId, { assignment: { subject, sessionId, by: principal.subject, at: now }, revision: task.revision + 1, updatedAt: now });
+  await appendEvent(db, { taskId, scope: task.scope, kind: "assigned", data: { subject, sessionId }, now });
+  return { revision: task.revision + 1 };
+}
+
+async function unreconciledAttempts(db, taskId) {
+  const attempts = await db
+    .query("attempts")
+    .withIndex("by_task", (q) => q.eq("taskId", taskId))
+    .collect();
+  return attempts.filter((attempt) => attempt.state === "uncertain");
+}
+
 async function ownerAttempt(db, task) {
   return task.ownerAttemptId ? db.get(task.ownerAttemptId) : null;
 }
@@ -165,12 +200,22 @@ export async function claimTask(db, principal, { taskId, expectedRevision, sessi
     if (task.revision !== expectedRevision) {
       throw new StateError("stale-revision", `task revision is ${task.revision}, expected ${expectedRevision}`, { revision: task.revision });
     }
+    if (!task.assignment || task.assignment.subject !== principal.subject || task.assignment.sessionId !== sessionId) {
+      throw new StateError("forbidden", "the coordinator has not assigned this task to this worker session");
+    }
     if (!["open", "claimed"].includes(task.state)) throw new StateError("invalid-state", `task is ${task.state}`);
     const current = await ownerAttempt(db, task);
     if (leaseLive(current, now)) throw new StateError("claimed", "another attempt holds a live lease", { attemptId: current._id });
-    if (current && ["reserved", "entered-unknown"].includes(current.state)) {
-      // Expired owner: settle it before creating the successor.
-      await db.patch(current._id, { state: current.state === "entered-unknown" ? "uncertain" : "abandoned", settledAt: now });
+    if (current && current.state === "entered-unknown") {
+      // Dispatched work with unknown effects: never issue a successor before reconciliation.
+      await db.patch(current._id, { state: "uncertain", settledAt: now });
+      await db.patch(taskId, { state: "needs-reconciliation", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
+      await appendEvent(db, { taskId, scope: task.scope, kind: "needs-reconciliation", data: { attemptId: current._id }, now });
+      return { blocked: "needs-reconciliation", attemptId: current._id };
+    }
+    if (current && current.state === "reserved") await db.patch(current._id, { state: "abandoned", settledAt: now });
+    if ((await unreconciledAttempts(db, taskId)).length) {
+      throw new StateError("needs-reconciliation", "an earlier attempt has uncertain effects; reconcile it first");
     }
     if (!Number.isFinite(leaseMs) || leaseMs <= 0 || leaseMs > 6 * 60 * 60 * 1000) throw new StateError("invalid-request", "lease must be positive and bounded");
     const generation = task.generation + 1;
@@ -263,7 +308,7 @@ export async function releaseAttempt(db, principal, { attemptId, generation, now
   if (!isCurrent) throw new StateError("fenced", "a superseded attempt cannot release its successor");
   const state = attempt.state === "entered-unknown" ? "uncertain" : "abandoned";
   await db.patch(attemptId, { state, settledAt: now });
-  await db.patch(task._id, { state: "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
+  await db.patch(task._id, { state: state === "uncertain" ? "needs-reconciliation" : "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
   await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "released", data: { attemptId, state }, now });
   return { state };
 }
@@ -277,24 +322,59 @@ export async function expireLeases(db, { taskIds, now }) {
     if (!attempt || attempt.leaseExpiresAt > now || !["reserved", "entered-unknown"].includes(attempt.state)) continue;
     const state = attempt.state === "entered-unknown" ? "uncertain" : "abandoned";
     await db.patch(attempt._id, { state, settledAt: now });
-    await db.patch(taskId, { state: "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
+    await db.patch(taskId, { state: state === "uncertain" ? "needs-reconciliation" : "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
     await appendEvent(db, { taskId, scope: task.scope, kind: "lease-expired", data: { attemptId: attempt._id, state }, now });
     settled.push({ attemptId: attempt._id, state });
   }
   return settled;
 }
 
+// The coordinator records what actually happened to uncertain work, with evidence.
+export async function reconcileAttempt(db, principal, { attemptId, observed, evidence, idempotencyKey, now }) {
+  if (!["completed", "not-run"].includes(observed)) throw new StateError("invalid-request", "observed must be completed or not-run");
+  if (!evidence) throw new StateError("invalid-request", "reconciliation needs evidence");
+  const attempt = await loadScoped(db, principal, "attempts", attemptId, "coordinator");
+  return idempotent(db, { key: idempotencyKey, operation: "reconcileAttempt", subject: principal.subject, request: { attemptId, observed, evidence }, now }, async () => {
+    if (attempt.state !== "uncertain") throw new StateError("invalid-state", `attempt is ${attempt.state}`);
+    await db.patch(attemptId, { state: observed === "completed" ? "reconciled-completed" : "reconciled-not-run", reconciliation: { observed, evidence, by: principal.subject, at: now } });
+    const task = await db.get(attempt.taskId);
+    const remaining = (await unreconciledAttempts(db, task._id)).length;
+    const state = remaining ? "needs-reconciliation" : "open";
+    await db.patch(task._id, { state, revision: task.revision + 1, nextAction: observed === "completed" ? "inspect reconciled effects before any retry" : task.nextAction, updatedAt: now });
+    await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "reconciled", data: { attemptId, observed }, now });
+    return { state };
+  });
+}
+
 // ---- artifacts, decisions, reviews, reservations ----
 
-export async function recordArtifact(db, principal, { taskId, kind, sha256, bytes, inline = null, uri = null, now }) {
-  const task = await loadScoped(db, principal, "tasks", taskId, "worker");
+const ARTIFACT_KIND = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const OPAQUE_URI = /^artifact:\/\/[A-Za-z0-9._~-]{1,200}$/;
+
+// Worker artifacts are bound to a live attempt; late ones are quarantined.
+// Coordinator artifacts (attemptId null) need the coordinator role.
+export async function recordArtifact(db, principal, { taskId, attemptId = null, generation = null, kind, sha256, bytes, inline = null, uri = null, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, attemptId ? "worker" : "coordinator");
+  if (!ARTIFACT_KIND.test(kind ?? "")) throw new StateError("invalid-request", "artifact kind must be a short lowercase slug");
   if (!/^[0-9a-f]{64}$/.test(sha256 ?? "")) throw new StateError("invalid-request", "artifact needs a sha256 identity");
+  if (!Number.isInteger(bytes) || bytes < 0) throw new StateError("invalid-request", "artifact bytes must be a non-negative integer");
   if (inline !== null) {
     if (new TextEncoder().encode(inline).length > MAX_INLINE_ARTIFACT_BYTES) throw new StateError("too-large", "inline artifacts are bounded; store the body privately and pass a uri");
     if (SECRET_PATTERN.test(inline)) throw new StateError("credential-detected", "artifact content looks like a credential");
   }
-  if (uri !== null && !/^(?:artifact|s3|gs|file):\/\//.test(uri)) throw new StateError("invalid-request", "artifact uri scheme not allowed");
-  return db.insert("artifacts", { table: "artifacts", taskId, scope: task.scope, scopeKey: task.scopeKey, kind, sha256, bytes, inline, uri, recordedBy: principal.subject, at: now });
+  if (uri !== null && (!OPAQUE_URI.test(uri) || SECRET_PATTERN.test(uri))) {
+    throw new StateError("invalid-request", "artifact uri must be an opaque artifact:// reference");
+  }
+  if (attemptId) {
+    const attempt = await db.get(attemptId);
+    const live = attempt && attempt.taskId === taskId && attempt.subject === principal.subject && task.ownerAttemptId === attemptId && task.generation === generation && leaseLive(attempt, now);
+    if (!live) {
+      const quarantineId = await db.insert("quarantine", { table: "quarantine", taskId, scope: task.scope, scopeKey: task.scopeKey, attemptId, generation: generation ?? -1, outcome: "artifact", result: { kind, sha256, bytes }, reason: "artifact-from-non-live-attempt", at: now });
+      return { accepted: false, quarantineId };
+    }
+  }
+  const artifactId = await db.insert("artifacts", { table: "artifacts", taskId, attemptId, scope: task.scope, scopeKey: task.scopeKey, kind, sha256, bytes, inline, uri, recordedBy: principal.subject, at: now });
+  return { accepted: true, artifactId };
 }
 
 export async function recordDecision(db, principal, { taskId, decision, rationale, evidence = [], now }) {
@@ -351,14 +431,30 @@ export async function restoreTask(db, principal, bundle, { now }) {
   if (bundle?.format !== "ai-os-task-export" || bundle.schemaVersion !== SCHEMA_VERSION) throw new StateError("incompatible", "unsupported export format");
   await requireScope(db, principal, bundle.task.scope, "coordinator");
   const { _id: oldTaskId, _creationTime, ...task } = bundle.task;
-  const taskId = await db.insert("tasks", { ...task, state: task.state === "claimed" ? "open" : task.state, ownerAttemptId: null, restoredFrom: oldTaskId, revision: task.revision + 1, updatedAt: now });
+  // Imported history is never authoritative: the task lands in `restored`, with no
+  // owner, assignment or completion, whatever the bundle claims.
+  const taskId = await db.insert("tasks", {
+    ...task,
+    state: "restored",
+    previousState: task.state,
+    ownerAttemptId: null,
+    assignment: null,
+    restoredFrom: oldTaskId,
+    revision: task.revision + 1,
+    updatedAt: now,
+  });
   const idMap = new Map();
-  for (const table of EXPORT_TABLES) {
+  const remap = (value) => (typeof value === "string" && idMap.has(value) ? idMap.get(value) : value);
+  // Attempts first, so later records can point at their restored ids.
+  for (const table of ["attempts", ...EXPORT_TABLES.filter((name) => name !== "attempts")]) {
     for (const record of bundle.records[table] ?? []) {
       const { _id, _creationTime: created, ...fields } = record;
       if (fields.scopeKey !== task.scopeKey) throw new StateError("forbidden", "export contains records from another scope");
       const patched = { ...fields, taskId, restoredFrom: _id };
       if (table === "attempts") Object.assign(patched, { state: "restored", previousState: fields.state, leaseExpiresAt: 0 });
+      if (table === "reviews" || table === "decisions") patched.restored = true;
+      if ("attemptId" in fields && fields.attemptId) Object.assign(patched, { attemptId: remap(fields.attemptId), originalAttemptId: fields.attemptId });
+      if (fields.data?.attemptId) patched.data = { ...fields.data, attemptId: remap(fields.data.attemptId), originalAttemptId: fields.data.attemptId };
       idMap.set(_id, await db.insert(table, patched));
     }
   }

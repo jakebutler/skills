@@ -38,6 +38,8 @@ export default defineSchema({
     createdBy: v.string(),
     createdAt: v.number(),
     updatedAt: v.number(),
+    assignment: v.optional(v.union(v.null(), v.object({ subject: v.string(), sessionId: v.string(), by: v.string(), at: v.number() }))),
+    previousState: v.optional(v.string()),
     restoredFrom: v.optional(v.string()),
   }).index("by_scope", ["scopeKey"]),
   attempts: defineTable({
@@ -56,11 +58,14 @@ export default defineSchema({
     enteredAt: v.optional(v.number()),
     effect: v.optional(v.any()),
     previousState: v.optional(v.string()),
+    reconciliation: v.optional(v.any()),
   }).index("by_task", ["taskId"]),
   events: defineTable({ table: v.literal("events"), ...scoped, kind: v.string(), data: v.any(), at: v.number() }).index("by_task", ["taskId"]),
   artifacts: defineTable({
     table: v.literal("artifacts"),
     ...scoped,
+    attemptId: v.optional(v.union(v.null(), v.string())),
+    originalAttemptId: v.optional(v.string()),
     kind: v.string(),
     sha256: v.string(),
     bytes: v.number(),
@@ -77,6 +82,7 @@ export default defineSchema({
     evidence: v.array(v.any()),
     by: v.string(),
     at: v.number(),
+    restored: v.optional(v.boolean()),
   }).index("by_task", ["taskId"]),
   reviews: defineTable({
     table: v.literal("reviews"),
@@ -87,6 +93,7 @@ export default defineSchema({
     reviewerFamilies: v.array(v.string()),
     findingsCount: v.number(),
     at: v.number(),
+    restored: v.optional(v.boolean()),
   }).index("by_task", ["taskId"]),
   reservations: defineTable({ table: v.literal("reservations"), ...scoped, kind: v.string(), value: v.any(), at: v.number() })
     .index("by_task", ["taskId"])
@@ -95,6 +102,7 @@ export default defineSchema({
     table: v.literal("quarantine"),
     ...scoped,
     attemptId: v.string(),
+    originalAttemptId: v.optional(v.string()),
     generation: v.number(),
     outcome: v.string(),
     result: v.any(),
