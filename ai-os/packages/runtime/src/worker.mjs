@@ -13,6 +13,13 @@ import { globToRegExp } from "./instructions.mjs";
 
 export const WORKER_RESULT_STATUSES = Object.freeze(["candidate-ready", "failed-checks", "incomplete", "rejected", "interrupted"]);
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const item of Object.values(value)) deepFreeze(item);
+  }
+  return value;
+}
 
 function git(cwd, args) {
   return execFileSync("git", args, {
@@ -45,7 +52,10 @@ export function buildWorkerPacket({ goal, contract, exclusions = [], permittedPa
   ]
     .filter(Boolean)
     .join("\n\n");
-  return { goal, contract, exclusions, permittedPaths, focusedChecks, limits, stopConditions, text, packetHash: sha256(text) };
+  // The hash covers the whole execution contract (prompt, scope, checks, limits), and
+  // the packet is frozen so what runs is what was hashed.
+  const contractFields = structuredClone({ goal, contract: contract ?? null, exclusions, permittedPaths, focusedChecks, limits, stopConditions, text });
+  return deepFreeze({ ...contractFields, packetHash: sha256(JSON.stringify(contractFields)) });
 }
 
 // Disposable clone at an exact base: the source checkout is never the workspace.
@@ -122,25 +132,16 @@ export function parseOpenCodeEvents(stdout) {
   return summary;
 }
 
-// Observed identity comes from the host's exported session, never from the model.
+// Observed identity comes from the host's exported session, never from the model:
+// only assistant message metadata counts; user or tool payloads cannot supply it.
 export function identityFromExport(exported, { host = "opencode" } = {}) {
-  let modelID = null;
-  let providerID = null;
-  const visit = (value) => {
-    if (!value || typeof value !== "object") return;
-    if (typeof value.modelID === "string" && typeof value.providerID === "string") {
-      if (modelID && (modelID !== value.modelID || providerID !== value.providerID)) {
-        modelID = "mixed";
-        return;
-      }
-      modelID = value.modelID;
-      providerID = value.providerID;
-    }
-    for (const item of Object.values(value)) visit(item);
-  };
-  visit(exported);
-  if (modelID === "mixed") return observeIdentity({ host, observedModel: null, evidenceSource: null });
-  return observeIdentity({ host, provider: providerID, observedModel: modelID, evidenceSource: modelID ? "host-event-stream" : null });
+  const assistant = (Array.isArray(exported?.messages) ? exported.messages : [])
+    .map((message) => message?.info)
+    .filter((info) => info?.role === "assistant" && typeof info.modelID === "string" && typeof info.providerID === "string");
+  const identities = [...new Set(assistant.map((info) => `${info.providerID}/${info.modelID}`))];
+  if (identities.length !== 1) return observeIdentity({ host, observedModel: null, evidenceSource: null });
+  const [providerID, ...model] = identities[0].split("/");
+  return observeIdentity({ host, provider: providerID, observedModel: model.join("/"), evidenceSource: "host-event-stream" });
 }
 
 function inScope(file, permittedPaths) {
@@ -174,37 +175,62 @@ export function runChecks(workspace, checks) {
   });
 }
 
-// Default executor: spawn the host binary with a private, minimal environment.
+// Default executor: spawn the host binary with a private, minimal environment. The
+// isolation variables are applied last so caller-provided env cannot override them.
+// The child gets its own process group so timeouts and cancellation stop its tools too.
 export function createProcessExecutor({ binary = "opencode", prefixArgs = [], env = {} } = {}) {
+  const isolatedEnv = (configPath) => ({
+    ...env,
+    PATH: process.env.PATH,
+    HOME: path.dirname(configPath),
+    OPENCODE_CONFIG: configPath,
+    XDG_CONFIG_HOME: path.dirname(configPath),
+  });
   return {
     run({ args, cwd, configPath, timeoutMs, signal }) {
+      if (signal?.aborted) return Promise.resolve({ exitCode: null, stdout: "", stderr: "", killedBy: "cancelled", started: false });
       return new Promise((resolve) => {
-        const child = spawn(binary, [...prefixArgs, ...args], {
-          cwd,
-          env: { PATH: process.env.PATH, HOME: path.dirname(configPath), OPENCODE_CONFIG: configPath, XDG_CONFIG_HOME: path.dirname(configPath), ...env },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        let child;
+        try {
+          child = spawn(binary, [...prefixArgs, ...args], { cwd, env: isolatedEnv(configPath), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+        } catch (error) {
+          resolve({ exitCode: null, stdout: "", stderr: "", spawnError: String(error.message ?? error) });
+          return;
+        }
         let stdout = "";
         let stderr = "";
         let killedBy = null;
+        let settled = false;
+        const killGroup = (signalName) => {
+          try {
+            if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signalName);
+            else child.kill(signalName);
+          } catch {}
+        };
         const stop = (reason) => {
           if (killedBy) return;
           killedBy = reason;
-          child.kill("SIGTERM");
-          setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+          killGroup("SIGTERM");
+          setTimeout(() => killGroup("SIGKILL"), 2_000).unref();
+        };
+        const done = (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          killGroup("SIGKILL"); // reap any descendants still holding the group
+          resolve(result);
         };
         const timer = setTimeout(() => stop("timeout"), timeoutMs);
         signal?.addEventListener("abort", () => stop("cancelled"), { once: true });
+        child.on("error", (error) => done({ exitCode: null, stdout, stderr, killedBy, spawnError: String(error.message ?? error) }));
         child.stdout.on("data", (chunk) => (stdout += chunk));
         child.stderr.on("data", (chunk) => (stderr += chunk));
-        child.on("close", (code) => {
-          clearTimeout(timer);
-          resolve({ exitCode: code, stdout, stderr, killedBy });
-        });
+        child.on("exit", (code) => setTimeout(() => done({ exitCode: code, stdout, stderr, killedBy }), 50));
+        child.on("close", (code) => done({ exitCode: code, stdout, stderr, killedBy }));
       });
     },
     exportSession({ sessionID, cwd, configPath }) {
-      const run = spawnSync(binary, [...prefixArgs, "export", sessionID], { cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: path.dirname(configPath), OPENCODE_CONFIG: configPath, XDG_CONFIG_HOME: path.dirname(configPath), ...env }, timeout: 30_000 });
+      const run = spawnSync(binary, [...prefixArgs, "export", sessionID], { cwd, encoding: "utf8", env: isolatedEnv(configPath), timeout: 30_000 });
       if (run.status !== 0) return null;
       try {
         return JSON.parse(run.stdout);
@@ -238,6 +264,8 @@ export async function runWorker({ packet, workspace, model, executor, signal, ro
       exitCode: run.exitCode,
       wallMs: Date.now() - started,
     };
+    if (run.spawnError) return { ...base, status: "incomplete", problems: [`worker could not start: ${run.spawnError}`] };
+    if (run.killedBy === "cancelled" && run.started === false) return { ...base, status: "interrupted", problems: ["cancelled before launch; nothing ran"], started: false };
     if (run.killedBy === "cancelled") return { ...base, status: "interrupted", problems: ["cancelled; effects and usage are uncertain"] };
     if (run.killedBy === "timeout") return { ...base, status: "incomplete", problems: ["wall-clock limit reached; result is partial"] };
     const collected = collectPatch(workspace.dir, { baseCommit: workspace.baseCommit, permittedPaths: packet.permittedPaths });
@@ -248,6 +276,12 @@ export async function runWorker({ packet, workspace, model, executor, signal, ro
     }
     if (!collected.ok) return { ...base, status: "incomplete", problems: [collected.problem] };
     const checks = runChecks(workspace.dir, packet.focusedChecks);
+    // Checks must leave the tree exactly as collected; otherwise the patch would not
+    // be what was tested.
+    const after = collectPatch(workspace.dir, { baseCommit: workspace.baseCommit, permittedPaths: packet.permittedPaths });
+    if (!after.ok || after.tree !== collected.tree) {
+      return { ...base, status: "rejected", problems: ["focused checks modified the workspace; the tested tree differs from the collected patch"], files: after.files ?? collected.files };
+    }
     return {
       ...base,
       status: checks.every((check) => check.passed) ? "candidate-ready" : "failed-checks",

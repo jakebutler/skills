@@ -26,7 +26,12 @@ const write = (file, text) => fs.writeFileSync(path.join(dir, file), text);
 const finish = (reason) => emit({ type: "step_finish", part: { type: "step-finish", reason, snapshot: "snap", cost: 0.0021, tokens: { input: 1200, output: 300, reasoning: 0, cache: { read: 100, write: 0 } } } });
 
 emit({ type: "step_start", part: { type: "step-start", snapshot: "snap" } });
-if (scenario === "hang") {
+if (scenario === "spawn-grandchild") {
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  fs.writeFileSync(process.env.FAKE_OPENCODE_PIDFILE, String(child.pid));
+  setTimeout(() => {}, 60_000);
+} else if (scenario === "hang") {
   setTimeout(() => {}, 60_000);
 } else if (scenario === "error") {
   emit({ type: "error", error: { name: "APIError", data: { message: "upstream 500" } } });

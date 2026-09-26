@@ -44,21 +44,23 @@ const packet = buildWorkerPacket({
   contract: "slugify(text): lowercase, non-alphanumeric runs become '-', trimmed of '-'.",
   exclusions: ["do not edit tests or package.json"],
   permittedPaths: ["src/**"],
-  focusedChecks: [{ command: ["node", "--test", "--test-reporter=tap", "test/"], timeoutMs: 30_000, countPattern: "^# tests (\\d+)", minTests: 2 }],
+  focusedChecks: [{ command: ["node", "--test", "--test-reporter=tap", "test/*.test.mjs"], timeoutMs: 30_000, countPattern: "^# tests (\\d+)", minTests: 2 }],
   limits: { wallMs: 20_000 },
   stopConditions: ["the contract is ambiguous"],
 });
-// node --test with a directory argument needs a glob in current Node versions.
-packet.focusedChecks[0].command = ["node", "--test", "--test-reporter=tap", "test/*.test.mjs"];
+assert.throws(() => {
+  packet.focusedChecks[0].command = ["rm", "-rf", "/"];
+}, TypeError, "the executed contract is frozen");
 assert.throws(() => buildWorkerPacket({ goal: "x", permittedPaths: [], focusedChecks: [], limits: {} }), /permittedPaths required/);
 assert.match(packet.packetHash, /^[0-9a-f]{64}$/);
 
 const executorFor = (scenario, extraEnv = {}) =>
   createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_LOG: log, ...extraEnv } });
-async function attempt(scenario, { limits, extraEnv, signal } = {}) {
+async function attempt(scenario, { limits, extraEnv, signal, checks } = {}) {
   const workspace = prepareWorkspace({ sourceRepo: source, baseCommit, root });
-  const result = await runWorker({ packet: limits ? { ...packet, limits } : packet, workspace, model: "glm-5.3", executor: executorFor(scenario, extraEnv), signal, root });
-  return { workspace, result };
+  const runPacket = limits || checks ? buildWorkerPacket({ goal: packet.goal, permittedPaths: packet.permittedPaths, focusedChecks: checks ?? packet.focusedChecks, limits: limits ?? packet.limits }) : packet;
+  const result = await runWorker({ packet: runPacket, workspace, model: "glm-5.3", executor: executorFor(scenario, extraEnv), signal, root });
+  return { workspace, result, runPacket };
 }
 
 try {
@@ -115,8 +117,46 @@ try {
   assert.equal(anonymous.status, "candidate-ready");
   assert.equal(anonymous.identity.verified, false, "without host identity evidence the author stays unverified");
 
+  // The packet hash covers checks and limits, not only the prompt.
+  const variantPacket = (await attempt("implement", { limits: { wallMs: 19_000 } })).runPacket;
+  assert.notEqual(variantPacket.packetHash, packet.packetHash);
+
+  // Caller env cannot override isolation variables.
+  fs.writeFileSync(log, "");
+  await attempt("implement", { extraEnv: { OPENCODE_CONFIG: "/tmp/evil.json", XDG_CONFIG_HOME: "/tmp/evil", HOME: "/tmp/evil" } });
+  const isolatedRun = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).find((entry) => entry.args[0] === "run");
+  assert.deepEqual(isolatedRun.config.enabled_providers, ["digitalocean"], "the private config was loaded, not the caller's");
+
+  // A pre-aborted signal never launches the worker.
+  fs.writeFileSync(log, "");
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const notStarted = (await attempt("implement", { signal: preAborted.signal })).result;
+  assert.equal(notStarted.status, "interrupted");
+  assert.equal(notStarted.started, false);
+  assert.equal(fs.readFileSync(log, "utf8").trim(), "", "no process was spawned");
+
+  // A missing binary is a typed failure, not a coordinator crash.
+  const missing = await runWorker({ packet, workspace: prepareWorkspace({ sourceRepo: source, baseCommit, root }), model: "glm-5.3", executor: createProcessExecutor({ binary: path.join(root, "no-such-opencode") }), root });
+  assert.equal(missing.status, "incomplete");
+  assert.match(missing.problems[0], /could not start/);
+
+  // Checks that rewrite files are rejected.
+  const mutating = (await attempt("implement", { checks: [{ command: ["node", "-e", "require('fs').appendFileSync('src/slugify.mjs', '// formatted\\n')"], timeoutMs: 10_000 }] })).result;
+  assert.equal(mutating.status, "rejected");
+  assert.match(mutating.problems[0], /checks modified the workspace/);
+
+  // Timeout kills tool subprocesses in the worker's process group.
+  const pidFile = path.join(root, "grandchild.pid");
+  const hung = (await attempt("spawn-grandchild", { limits: { wallMs: 500 }, extraEnv: { FAKE_OPENCODE_PIDFILE: pidFile } })).result;
+  assert.equal(hung.status, "incomplete");
+  const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.throws(() => process.kill(grandchild, 0), /ESRCH/, "the tool subprocess was stopped with the worker");
+
   // Unit-level contracts.
-  assert.equal(identityFromExport({ messages: [{ info: { modelID: "glm-5.3", providerID: "digitalocean" } }, { info: { modelID: "kimi-k3", providerID: "digitalocean" } }] }).verified, false, "mixed models are not one identity");
+  assert.equal(identityFromExport({ messages: [{ info: { role: "assistant", modelID: "glm-5.3", providerID: "digitalocean" } }, { info: { role: "assistant", modelID: "kimi-k3", providerID: "digitalocean" } }] }).verified, false, "mixed models are not one identity");
+  assert.equal(identityFromExport({ messages: [{ info: { role: "user", modelID: "kimi-k3", providerID: "digitalocean" } }], parts: [{ modelID: "kimi-k3", providerID: "digitalocean" }] }).verified, false, "user/tool payloads cannot supply identity");
   const parsed = parseOpenCodeEvents('{"type":"step_start","sessionID":"s"}\nnot json\n{"type":"step_finish","sessionID":"s","part":{"reason":"stop","tokens":{"input":1}}}\n');
   assert.equal(parsed.malformedLines, 1);
   assert.equal(parsed.completed, true);
