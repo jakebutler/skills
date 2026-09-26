@@ -1,0 +1,379 @@
+// Shared task/attempt state for AI OS. Pure domain logic over the Convex `ctx.db`
+// API subset (get, insert, patch, query().withIndex().unique()/collect()), so the
+// same code runs in Convex mutations and in the in-memory test database.
+//
+// Invariants:
+// - One accepting owner per task: claims bump a fencing generation.
+// - Results are accepted only from the current generation with a live lease;
+//   anything else is kept as quarantined evidence, never applied.
+// - Mutations never call models or tools. Work that was dispatched but not
+//   reported stays `entered-unknown` until reconciled.
+// - Scope is derived from the authenticated principal's grants, never from a
+//   caller-supplied project id alone.
+
+export const API_VERSION = 1;
+export const SCHEMA_VERSION = 1;
+export const SUPPORTED_CLIENT_PROTOCOLS = Object.freeze({ min: 1, max: 1 });
+
+export const TASK_STATES = Object.freeze(["open", "claimed", "awaiting-review", "done", "blocked", "cancelled"]);
+export const ATTEMPT_STATES = Object.freeze([
+  "reserved", // claimed, nothing dispatched yet (unentered)
+  "entered-unknown", // dispatched; outcome unknown until reported or reconciled
+  "succeeded",
+  "failed",
+  "uncertain", // lease lapsed after dispatch; effects must be reconciled
+  "abandoned", // lease lapsed before dispatch; nothing ran
+  "cancelled",
+  "restored", // imported history; never accepting
+]);
+export const AUDIENCES = Object.freeze(["participant", "evaluator"]);
+export const MAX_INLINE_ARTIFACT_BYTES = 64 * 1024;
+
+export class StateError extends Error {
+  constructor(code, message, details = {}) {
+    super(`${code}: ${message}`);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+const SECRET_PATTERN = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{8,}|dop_v1_[A-Za-z0-9]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16})/;
+
+// ---- scope ----
+
+export function scopeKey({ projectId, lab = null, audience = "participant" }) {
+  if (!projectId) throw new StateError("invalid-scope", "projectId is required");
+  if (!AUDIENCES.includes(audience)) throw new StateError("invalid-scope", `unknown audience ${audience}`);
+  const labPart = lab ? `${lab.campaign}/${lab.arm}/${lab.trial}` : "-";
+  if (lab && (!lab.campaign || !lab.arm || !lab.trial)) throw new StateError("invalid-scope", "lab scope needs campaign, arm and trial");
+  return `${projectId}|${labPart}|${audience}`;
+}
+
+export async function requireScope(db, principal, scope, role) {
+  if (!principal?.subject) throw new StateError("unauthenticated", "no authenticated principal");
+  const key = scopeKey(scope);
+  const grant = await db
+    .query("grants")
+    .withIndex("by_subject_scope", (q) => q.eq("subject", principal.subject).eq("scopeKey", key))
+    .unique();
+  if (!grant || grant.revoked) throw new StateError("forbidden", `principal has no grant for ${key}`);
+  if (role && !grant.roles.includes(role)) throw new StateError("forbidden", `grant for ${key} lacks role ${role}`);
+  return { key, grant };
+}
+
+async function loadScoped(db, principal, table, id, role) {
+  const record = await db.get(id);
+  if (!record || record.table !== table) throw new StateError("not-found", `${table} ${id} not found`);
+  // The record's own scope decides access; a guessed id from another scope fails here.
+  await requireScope(db, principal, record.scope, role);
+  return record;
+}
+
+async function appendEvent(db, { taskId, scope, kind, data, now }) {
+  await db.insert("events", { table: "events", taskId, scope, scopeKey: scopeKey(scope), kind, data, at: now });
+}
+
+// ---- idempotency ----
+
+function stableHash(value) {
+  // Small deterministic hash (FNV-1a over canonical JSON); only compares request shapes.
+  const canonical = JSON.stringify(value, (key, item) =>
+    item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item,
+  );
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < canonical.length; index += 1) {
+    hash ^= canonical.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0") + canonical.length.toString(16);
+}
+
+async function idempotent(db, { key, operation, subject, request, now }, run) {
+  if (!key) throw new StateError("invalid-request", `${operation} requires an idempotency key`);
+  const requestHash = stableHash({ operation, request });
+  const existing = await db
+    .query("idempotency")
+    .withIndex("by_key", (q) => q.eq("subject", subject).eq("key", key))
+    .unique();
+  if (existing) {
+    if (existing.requestHash !== requestHash) {
+      throw new StateError("idempotency-mismatch", `key ${key} was used for a different ${existing.operation} request`);
+    }
+    return existing.response;
+  }
+  const response = await run();
+  await db.insert("idempotency", { table: "idempotency", subject, key, operation, requestHash, response, at: now });
+  return response;
+}
+
+// ---- grants (administrative) ----
+
+export async function grantScope(db, { subject, scope, roles, now }) {
+  const key = scopeKey(scope);
+  const existing = await db
+    .query("grants")
+    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", key))
+    .unique();
+  if (existing) {
+    await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...roles])], revoked: false });
+    return existing._id;
+  }
+  return db.insert("grants", { table: "grants", subject, scope, scopeKey: key, roles, revoked: false, at: now });
+}
+
+// ---- tasks ----
+
+export async function createTask(db, principal, { scope, title, acceptance = [], sourceIdentity = null, idempotencyKey, now }) {
+  await requireScope(db, principal, scope, "coordinator");
+  return idempotent(db, { key: idempotencyKey, operation: "createTask", subject: principal.subject, request: { scope, title, acceptance, sourceIdentity }, now }, async () => {
+    const taskId = await db.insert("tasks", {
+      table: "tasks",
+      scope,
+      scopeKey: scopeKey(scope),
+      title,
+      acceptance,
+      sourceIdentity,
+      state: "open",
+      revision: 1,
+      generation: 0,
+      ownerAttemptId: null,
+      nextAction: null,
+      createdBy: principal.subject,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await appendEvent(db, { taskId, scope, kind: "task-created", data: { title }, now });
+    return { taskId, revision: 1 };
+  });
+}
+
+export async function getTask(db, principal, taskId) {
+  return loadScoped(db, principal, "tasks", taskId, null);
+}
+
+async function ownerAttempt(db, task) {
+  return task.ownerAttemptId ? db.get(task.ownerAttemptId) : null;
+}
+
+function leaseLive(attempt, now) {
+  return attempt && attempt.leaseExpiresAt > now && ["reserved", "entered-unknown"].includes(attempt.state);
+}
+
+export async function claimTask(db, principal, { taskId, expectedRevision, sessionId, role = "worker", leaseMs, identities = {}, idempotencyKey, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, role);
+  return idempotent(db, { key: idempotencyKey, operation: "claimTask", subject: principal.subject, request: { taskId, expectedRevision, sessionId, role, leaseMs, identities }, now }, async () => {
+    if (task.revision !== expectedRevision) {
+      throw new StateError("stale-revision", `task revision is ${task.revision}, expected ${expectedRevision}`, { revision: task.revision });
+    }
+    if (!["open", "claimed"].includes(task.state)) throw new StateError("invalid-state", `task is ${task.state}`);
+    const current = await ownerAttempt(db, task);
+    if (leaseLive(current, now)) throw new StateError("claimed", "another attempt holds a live lease", { attemptId: current._id });
+    if (current && ["reserved", "entered-unknown"].includes(current.state)) {
+      // Expired owner: settle it before creating the successor.
+      await db.patch(current._id, { state: current.state === "entered-unknown" ? "uncertain" : "abandoned", settledAt: now });
+    }
+    if (!Number.isFinite(leaseMs) || leaseMs <= 0 || leaseMs > 6 * 60 * 60 * 1000) throw new StateError("invalid-request", "lease must be positive and bounded");
+    const generation = task.generation + 1;
+    const attemptId = await db.insert("attempts", {
+      table: "attempts",
+      taskId,
+      scope: task.scope,
+      scopeKey: task.scopeKey,
+      generation,
+      sessionId,
+      subject: principal.subject,
+      role,
+      state: "reserved",
+      identities,
+      leaseExpiresAt: now + leaseMs,
+      createdAt: now,
+      result: null,
+    });
+    const revision = task.revision + 1;
+    await db.patch(taskId, { state: "claimed", generation, ownerAttemptId: attemptId, revision, updatedAt: now });
+    await appendEvent(db, { taskId, scope: task.scope, kind: "claimed", data: { attemptId, generation, sessionId }, now });
+    return { attemptId, generation, revision, leaseExpiresAt: now + leaseMs };
+  });
+}
+
+async function currentOwner(db, principal, { attemptId, generation, now }) {
+  const attempt = await loadScoped(db, principal, "attempts", attemptId, null);
+  const task = await db.get(attempt.taskId);
+  const isCurrent = task.ownerAttemptId === attemptId && task.generation === generation && attempt.generation === generation;
+  return { attempt, task, isCurrent, live: isCurrent && leaseLive(attempt, now) };
+}
+
+// Record that work is about to leave the database boundary. After this, a crash
+// leaves an `entered-unknown` attempt, never a silently lost one.
+export async function markEntered(db, principal, { attemptId, generation, effect, idempotencyKey, now }) {
+  const { attempt, task, live } = await currentOwner(db, principal, { attemptId, generation, now });
+  if (attempt.subject !== principal.subject) throw new StateError("forbidden", "only the attempt owner can enter it");
+  return idempotent(db, { key: idempotencyKey, operation: "markEntered", subject: principal.subject, request: { attemptId, generation, effect }, now }, async () => {
+    if (!live) throw new StateError("fenced", "attempt is not the live owner");
+    await db.patch(attemptId, { state: "entered-unknown", enteredAt: now, effect });
+    await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "entered", data: { attemptId, effect }, now });
+    return { ok: true };
+  });
+}
+
+export async function heartbeat(db, principal, { attemptId, generation, extendMs, now }) {
+  const { attempt, live } = await currentOwner(db, principal, { attemptId, generation, now });
+  if (attempt.subject !== principal.subject) throw new StateError("forbidden", "only the attempt owner can renew its lease");
+  if (!live) throw new StateError("fenced", "lease expired or superseded; renewal refused");
+  const ceiling = attempt.createdAt + 6 * 60 * 60 * 1000;
+  const leaseExpiresAt = Math.min(now + extendMs, ceiling);
+  await db.patch(attemptId, { leaseExpiresAt });
+  return { leaseExpiresAt };
+}
+
+export async function finalizeAttempt(db, principal, { attemptId, generation, outcome, result, identities = {}, nextAction = null, idempotencyKey, now }) {
+  if (!["succeeded", "failed", "cancelled"].includes(outcome)) throw new StateError("invalid-request", `unknown outcome ${outcome}`);
+  const { attempt, task, live } = await currentOwner(db, principal, { attemptId, generation, now });
+  if (attempt.subject !== principal.subject) throw new StateError("forbidden", "only the attempt owner can finalize it");
+  return idempotent(db, { key: idempotencyKey, operation: "finalizeAttempt", subject: principal.subject, request: { attemptId, generation, outcome, result, identities, nextAction }, now }, async () => {
+    if (!live) {
+      // Late or fenced data is retained as evidence but never applied.
+      const quarantineId = await db.insert("quarantine", {
+        table: "quarantine",
+        taskId: task._id,
+        scope: task.scope,
+        scopeKey: task.scopeKey,
+        attemptId,
+        generation,
+        outcome,
+        result,
+        reason: task.generation !== generation ? "superseded-generation" : "lease-expired",
+        at: now,
+      });
+      await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "quarantined", data: { attemptId, quarantineId }, now });
+      return { accepted: false, quarantineId };
+    }
+    await db.patch(attemptId, { state: outcome, result, identities: { ...attempt.identities, ...identities }, settledAt: now });
+    const revision = task.revision + 1;
+    const state = outcome === "succeeded" ? "awaiting-review" : "open";
+    await db.patch(task._id, { state, ownerAttemptId: null, revision, nextAction, updatedAt: now });
+    await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "finalized", data: { attemptId, outcome, nextAction }, now });
+    return { accepted: true, revision, state };
+  });
+}
+
+export async function releaseAttempt(db, principal, { attemptId, generation, now }) {
+  const { attempt, task, isCurrent } = await currentOwner(db, principal, { attemptId, generation, now });
+  if (attempt.subject !== principal.subject) throw new StateError("forbidden", "only the attempt owner can release it");
+  if (!isCurrent) throw new StateError("fenced", "a superseded attempt cannot release its successor");
+  const state = attempt.state === "entered-unknown" ? "uncertain" : "abandoned";
+  await db.patch(attemptId, { state, settledAt: now });
+  await db.patch(task._id, { state: "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
+  await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "released", data: { attemptId, state }, now });
+  return { state };
+}
+
+// Settle expired owners. Dispatched work becomes `uncertain` (reconcile before retry).
+export async function expireLeases(db, { taskIds, now }) {
+  const settled = [];
+  for (const taskId of taskIds) {
+    const task = await db.get(taskId);
+    const attempt = task && (await ownerAttempt(db, task));
+    if (!attempt || attempt.leaseExpiresAt > now || !["reserved", "entered-unknown"].includes(attempt.state)) continue;
+    const state = attempt.state === "entered-unknown" ? "uncertain" : "abandoned";
+    await db.patch(attempt._id, { state, settledAt: now });
+    await db.patch(taskId, { state: "open", ownerAttemptId: null, revision: task.revision + 1, updatedAt: now });
+    await appendEvent(db, { taskId, scope: task.scope, kind: "lease-expired", data: { attemptId: attempt._id, state }, now });
+    settled.push({ attemptId: attempt._id, state });
+  }
+  return settled;
+}
+
+// ---- artifacts, decisions, reviews, reservations ----
+
+export async function recordArtifact(db, principal, { taskId, kind, sha256, bytes, inline = null, uri = null, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "worker");
+  if (!/^[0-9a-f]{64}$/.test(sha256 ?? "")) throw new StateError("invalid-request", "artifact needs a sha256 identity");
+  if (inline !== null) {
+    if (new TextEncoder().encode(inline).length > MAX_INLINE_ARTIFACT_BYTES) throw new StateError("too-large", "inline artifacts are bounded; store the body privately and pass a uri");
+    if (SECRET_PATTERN.test(inline)) throw new StateError("credential-detected", "artifact content looks like a credential");
+  }
+  if (uri !== null && !/^(?:artifact|s3|gs|file):\/\//.test(uri)) throw new StateError("invalid-request", "artifact uri scheme not allowed");
+  return db.insert("artifacts", { table: "artifacts", taskId, scope: task.scope, scopeKey: task.scopeKey, kind, sha256, bytes, inline, uri, recordedBy: principal.subject, at: now });
+}
+
+export async function recordDecision(db, principal, { taskId, decision, rationale, evidence = [], now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  const id = await db.insert("decisions", { table: "decisions", taskId, scope: task.scope, scopeKey: task.scopeKey, decision, rationale, evidence, by: principal.subject, at: now });
+  await appendEvent(db, { taskId, scope: task.scope, kind: "decision", data: { decisionId: id }, now });
+  return id;
+}
+
+export async function recordReview(db, principal, { taskId, candidateId, receiptHash, status, reviewerFamilies, findingsCount, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  if (!/^[0-9a-f]{64}$/.test(receiptHash ?? "")) throw new StateError("invalid-request", "review needs its sealed receipt hash");
+  return db.insert("reviews", { table: "reviews", taskId, scope: task.scope, scopeKey: task.scopeKey, candidateId, receiptHash, status, reviewerFamilies, findingsCount, at: now });
+}
+
+export async function reserve(db, principal, { taskId, kind, value, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  const existing = await db
+    .query("reservations")
+    .withIndex("by_task_kind", (q) => q.eq("taskId", taskId).eq("kind", kind))
+    .unique();
+  if (existing) await db.patch(existing._id, { value, at: now });
+  else await db.insert("reservations", { table: "reservations", taskId, scope: task.scope, scopeKey: task.scopeKey, kind, value, at: now });
+  return { kind, value };
+}
+
+export async function taskEvents(db, principal, taskId) {
+  const task = await loadScoped(db, principal, "tasks", taskId, null);
+  return db
+    .query("events")
+    .withIndex("by_task", (q) => q.eq("taskId", task._id))
+    .collect();
+}
+
+// ---- export / restore ----
+
+const EXPORT_TABLES = ["attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine"];
+
+export async function exportTask(db, principal, taskId) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  const records = {};
+  for (const table of EXPORT_TABLES) {
+    records[table] = await db
+      .query(table)
+      .withIndex("by_task", (q) => q.eq("taskId", task._id))
+      .collect();
+  }
+  return { format: "ai-os-task-export", apiVersion: API_VERSION, schemaVersion: SCHEMA_VERSION, task, records };
+}
+
+// Restore keeps scope and history but never recreates authority: no grants, no
+// live owner, and every imported attempt becomes non-accepting `restored`.
+export async function restoreTask(db, principal, bundle, { now }) {
+  if (bundle?.format !== "ai-os-task-export" || bundle.schemaVersion !== SCHEMA_VERSION) throw new StateError("incompatible", "unsupported export format");
+  await requireScope(db, principal, bundle.task.scope, "coordinator");
+  const { _id: oldTaskId, _creationTime, ...task } = bundle.task;
+  const taskId = await db.insert("tasks", { ...task, state: task.state === "claimed" ? "open" : task.state, ownerAttemptId: null, restoredFrom: oldTaskId, revision: task.revision + 1, updatedAt: now });
+  const idMap = new Map();
+  for (const table of EXPORT_TABLES) {
+    for (const record of bundle.records[table] ?? []) {
+      const { _id, _creationTime: created, ...fields } = record;
+      if (fields.scopeKey !== task.scopeKey) throw new StateError("forbidden", "export contains records from another scope");
+      const patched = { ...fields, taskId, restoredFrom: _id };
+      if (table === "attempts") Object.assign(patched, { state: "restored", previousState: fields.state, leaseExpiresAt: 0 });
+      idMap.set(_id, await db.insert(table, patched));
+    }
+  }
+  await appendEvent(db, { taskId, scope: task.scope, kind: "restored", data: { from: oldTaskId, records: idMap.size }, now });
+  return { taskId };
+}
+
+// ---- environment / protocol ----
+
+export function serverInfo(environment) {
+  return {
+    service: "ai-os-shared-state",
+    apiVersion: API_VERSION,
+    schemaVersion: SCHEMA_VERSION,
+    supportedClientProtocols: SUPPORTED_CLIENT_PROTOCOLS,
+    environment: environment ?? "unset",
+  };
+}

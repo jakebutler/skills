@@ -27,3 +27,4 @@ jobs:
           node-version: 22
       - run: node scripts/ai-os-doctor.mjs --json
       - run: npm run test:proof-harness
+      - run: npm run test:backend

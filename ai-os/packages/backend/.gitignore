@@ -1,0 +1,3 @@
+node_modules/
+# Written by the Convex CLI once a deployment is configured; none is selected here.
+.env.local

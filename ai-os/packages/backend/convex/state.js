@@ -1,0 +1,86 @@
+import { ConvexError, v } from "convex/values";
+import { internalMutation, mutation, query } from "./_generated/server";
+import * as core from "./lib/core.js";
+
+// Thin wrappers: authenticate, take the transaction clock, map domain errors.
+async function principalOf(ctx) {
+  const identity = await ctx.auth.getUserIdentity();
+  return identity ? { subject: identity.tokenIdentifier } : null;
+}
+
+function guarded(handler) {
+  return async (ctx, args) => {
+    try {
+      return await handler(ctx, args, await principalOf(ctx), Date.now());
+    } catch (error) {
+      if (error instanceof core.StateError) throw new ConvexError({ code: error.code, message: error.message });
+      throw error;
+    }
+  };
+}
+
+const scope = v.object({
+  projectId: v.string(),
+  lab: v.optional(v.union(v.null(), v.object({ campaign: v.string(), arm: v.string(), trial: v.string() }))),
+  audience: v.optional(v.string()),
+});
+
+export const serverInfo = query({ args: {}, handler: async () => core.serverInfo(process.env.AI_OS_ENVIRONMENT) });
+
+export const createTask = mutation({
+  args: { scope, title: v.string(), acceptance: v.optional(v.array(v.string())), sourceIdentity: v.optional(v.any()), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.createTask(ctx.db, principal, { ...args, now })),
+});
+export const getTask = query({ args: { taskId: v.string() }, handler: guarded((ctx, args, principal) => core.getTask(ctx.db, principal, args.taskId)) });
+export const taskEvents = query({ args: { taskId: v.string() }, handler: guarded((ctx, args, principal) => core.taskEvents(ctx.db, principal, args.taskId)) });
+export const claimTask = mutation({
+  args: { taskId: v.string(), expectedRevision: v.number(), sessionId: v.string(), role: v.optional(v.string()), leaseMs: v.number(), identities: v.optional(v.any()), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.claimTask(ctx.db, principal, { ...args, now })),
+});
+export const markEntered = mutation({
+  args: { attemptId: v.string(), generation: v.number(), effect: v.any(), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.markEntered(ctx.db, principal, { ...args, now })),
+});
+export const heartbeat = mutation({
+  args: { attemptId: v.string(), generation: v.number(), extendMs: v.number() },
+  handler: guarded((ctx, args, principal, now) => core.heartbeat(ctx.db, principal, { ...args, now })),
+});
+export const finalizeAttempt = mutation({
+  args: { attemptId: v.string(), generation: v.number(), outcome: v.string(), result: v.any(), identities: v.optional(v.any()), nextAction: v.optional(v.any()), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.finalizeAttempt(ctx.db, principal, { ...args, now })),
+});
+export const releaseAttempt = mutation({
+  args: { attemptId: v.string(), generation: v.number() },
+  handler: guarded((ctx, args, principal, now) => core.releaseAttempt(ctx.db, principal, { ...args, now })),
+});
+export const recordArtifact = mutation({
+  args: { taskId: v.string(), kind: v.string(), sha256: v.string(), bytes: v.number(), inline: v.optional(v.union(v.null(), v.string())), uri: v.optional(v.union(v.null(), v.string())) },
+  handler: guarded((ctx, args, principal, now) => core.recordArtifact(ctx.db, principal, { inline: null, uri: null, ...args, now })),
+});
+export const recordDecision = mutation({
+  args: { taskId: v.string(), decision: v.string(), rationale: v.string(), evidence: v.optional(v.array(v.any())) },
+  handler: guarded((ctx, args, principal, now) => core.recordDecision(ctx.db, principal, { ...args, now })),
+});
+export const recordReview = mutation({
+  args: { taskId: v.string(), candidateId: v.string(), receiptHash: v.string(), status: v.string(), reviewerFamilies: v.array(v.string()), findingsCount: v.number() },
+  handler: guarded((ctx, args, principal, now) => core.recordReview(ctx.db, principal, { ...args, now })),
+});
+export const reserve = mutation({
+  args: { taskId: v.string(), kind: v.string(), value: v.any() },
+  handler: guarded((ctx, args, principal, now) => core.reserve(ctx.db, principal, { ...args, now })),
+});
+export const exportTask = query({ args: { taskId: v.string() }, handler: guarded((ctx, args, principal) => core.exportTask(ctx.db, principal, args.taskId)) });
+export const restoreTask = mutation({
+  args: { bundle: v.any() },
+  handler: guarded((ctx, args, principal, now) => core.restoreTask(ctx.db, principal, args.bundle, { now })),
+});
+
+// Administrative and scheduled paths are internal: not callable by workers.
+export const grantScope = internalMutation({
+  args: { subject: v.string(), scope, roles: v.array(v.string()) },
+  handler: guarded((ctx, args, _principal, now) => core.grantScope(ctx.db, { ...args, now })),
+});
+export const expireLeases = internalMutation({
+  args: { taskIds: v.array(v.string()) },
+  handler: guarded((ctx, args, _principal, now) => core.expireLeases(ctx.db, { ...args, now })),
+});
