@@ -18,9 +18,12 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
   // or a new review) can supersede its blockers; a reopen or timestamp bump cannot.
   // Superseded blockers stay visible for re-check.
   const checkpointAt = checkpoints.at(-1)?.at ?? Infinity;
+  const laterReviews = records.reviews.filter((review) => review.at > checkpointAt);
+  const laterReviewFindings = laterReviews.some((review) => review.status === "findings" || review.findingsCount > 0);
   const checkpointSuperseded =
     Boolean(latest) &&
-    (records.events.some((event) => ["finalized", "reconciled"].includes(event.kind) && event.at > checkpointAt) || records.reviews.some((review) => review.at > checkpointAt));
+    !laterReviewFindings &&
+    (records.events.some((event) => ["finalized", "reconciled", "inspection-resolved"].includes(event.kind) && event.at > checkpointAt) || laterReviews.some((review) => review.status === "no-findings" && review.findingsCount === 0));
   const findings = [];
   let currentHead = null;
   if (repoRoot && latest?.source?.headCommit) {

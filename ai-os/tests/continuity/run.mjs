@@ -151,6 +151,7 @@ try {
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
       assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
       assert.deepEqual(await state.lessonsFor({ scope }), [], "an unverified note is stored but not retrieved");
+      assert.deepEqual(state.principalFor("captureLesson"), { subject: "coord", role: "coordinator" }, "replay identity comes from the authenticated coordinator token");
       cache.close();
     } finally {
       await service.close();
@@ -298,6 +299,16 @@ try {
     assert.match(renderTaskView(moved), /## Earlier blockers to re-check\n- review found 2 issues/);
     assert.deepEqual(moved.blockers, []);
     assert.deepEqual(moved.checkpointBlockersToRecheck, ["review found 2 issues"]);
+    const findingAfterCheckpoint = {
+      ...blockedCheckpoint,
+      records: {
+        ...blockedCheckpoint.records,
+        reviews: [...blockedCheckpoint.records.reviews, { candidateId: "cand-1", status: "findings", findingsCount: 1, at: lastCheckpointAt + 2 }],
+      },
+    };
+    assert.deepEqual(reconstructResume({ bundle: findingAfterCheckpoint, artifactAvailable: () => true }).blockers, ["review found 2 issues"], "a later finding does not clear the checkpoint blocker");
+    const inspectionResolved = reconstructResume({ bundle: withEvents("inspection-resolved"), artifactAvailable: () => true });
+    assert.deepEqual(inspectionResolved.blockers, [], "an inspection resolution after the checkpoint supersedes its blockers");
     // Uncertain attempts block, including after a restore that kept them in previousState.
     const uncertainBundle = { ...bundle, records: { ...bundle.records, attempts: [{ _id: "attempts:9", generation: 2, state: "restored", previousState: "entered-unknown" }, { _id: "attempts:10", generation: 3, state: "uncertain" }] } };
     const uncertain = reconstructResume({ bundle: uncertainBundle }).blockers.filter((blocker) => /uncertain attempt/.test(blocker));

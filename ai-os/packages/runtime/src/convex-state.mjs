@@ -70,8 +70,9 @@ export async function createConvexStateAdapter({
   timeoutMs = 20_000,
   allowedHostSuffixes,
   allowLoopbackHttp = false,
-  // Host-declared subjects behind each token, for replay attribution checks. The
-  // service still authenticates the token; a wrong declaration fails closed there.
+  // Optional expected subjects are an integrity check only. Replay attribution is
+  // derived from the authenticated token through state:principal below, never from
+  // a host-declared subject.
   subjects = {},
 }) {
   if (!expectedEnvironment) throw new SharedStateError("invalid-config", "expectedEnvironment is required");
@@ -83,6 +84,15 @@ export async function createConvexStateAdapter({
   if (!compatibility.ok) throw new SharedStateError(compatibility.code, compatibility.action);
   if (info.environment !== expectedEnvironment) {
     throw new SharedStateError("wrong-environment", `service environment is ${info.environment}, expected ${expectedEnvironment}`);
+  }
+  const authenticatedSubjects = {
+    coordinator: (await coordinator.query("state:principal"))?.subject ?? null,
+    worker: (await worker.query("state:principal"))?.subject ?? null,
+  };
+  for (const role of ["coordinator", "worker"]) {
+    if (subjects[role] && authenticatedSubjects[role] !== subjects[role]) {
+      throw new SharedStateError("identity-mismatch", `${role} token authenticated as ${authenticatedSubjects[role] ?? "anonymous"}, expected the configured subject`);
+    }
   }
   let generation = 0;
   return {
@@ -112,7 +122,7 @@ export async function createConvexStateAdapter({
     releaseAttempt: (args) => worker.mutation("state:releaseAttempt", args),
     principalFor: (operation) => {
       const role = ["captureLesson", "lessonsFor", "recordArtifact", "recordReview", "createTask", "assignTask", "reopenForRepair", "reconcileAttempt", "exportTask"].includes(operation) ? "coordinator" : "worker";
-      return subjects[role] ? { subject: subjects[role], role } : null;
+      return authenticatedSubjects[role] ? { subject: authenticatedSubjects[role], role } : null;
     },
     // Last generation this client observed from the service (claims and reads).
     currentGeneration: () => generation,

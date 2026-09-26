@@ -9,6 +9,7 @@ export async function startFakeConvex({ tokens, environment = "lab", grants = []
   for (const grant of grants) await mutate((tx) => core.grantScope(tx, { ...grant, now: Date.now() }));
   const handlers = {
     "state:serverInfo": () => core.serverInfo(environment),
+    "state:principal": (_tx, principal) => ({ subject: principal?.subject ?? null }),
     "state:createTask": (tx, p, a) => core.createTask(tx, p, { ...a, now: Date.now() }),
     "state:assignTask": (tx, p, a) => core.assignTask(tx, p, { ...a, now: Date.now() }),
     "state:reopenForRepair": (tx, p, a) => core.reopenForRepair(tx, p, { ...a, now: Date.now() }),

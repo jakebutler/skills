@@ -26,6 +26,10 @@ const scope = v.object({
 });
 
 export const serverInfo = query({ args: {}, handler: async () => core.serverInfo(process.env.AI_OS_ENVIRONMENT) });
+export const principal = query({ args: {}, handler: async (ctx) => {
+  const identity = await ctx.auth.getUserIdentity();
+  return { subject: identity?.tokenIdentifier ?? null };
+} });
 
 export const createTask = mutation({
   args: { scope, title: v.string(), acceptance: v.optional(v.array(v.string())), sourceIdentity: v.optional(v.any()), idempotencyKey: v.string() },

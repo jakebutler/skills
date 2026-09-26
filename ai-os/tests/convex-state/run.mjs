@@ -23,6 +23,9 @@ try {
   await assert.rejects(() => createConvexStateAdapter({ url: service.url, coordinatorToken: () => "coord-token", workerToken: () => "worker-token", allowLoopbackHttp: true }), code(/invalid-config/));
   const state = await connect();
   assert.equal(state.serverInfo.apiVersion, 1);
+  assert.deepEqual(state.principalFor("createTask"), { subject: "coordinator@codex", role: "coordinator" });
+  assert.deepEqual(state.principalFor("claimTask"), { subject: "worker@opencode", role: "worker" });
+  await assert.rejects(() => connect({ subjects: { coordinator: "forged", worker: "worker@opencode" } }), code(/identity-mismatch/));
 
   // The full task lifecycle over HTTP, with each call made by the right principal.
   const created = await state.createTask({ scope, title: "demo", idempotencyKey: "k1" });
