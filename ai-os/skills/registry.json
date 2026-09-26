@@ -258,7 +258,11 @@
         "notes": "Combined first-party Convex router; not represented as upstream source."
       },
       "digest": "sha256:8184f8c43b05ef7e3c880f14f75c15c32834f7bad820ac789f387455dafdedd0",
-      "notes": "Recommends `npx convex ai-files install`; that refresh is a bootstrap effect, never executed by routine selection (F07/SK10)."
+      "notes": "Recommends `npx convex ai-files install`; that refresh is a bootstrap effect, never executed by routine selection (F07/SK10).",
+      "mentionedEffects": [
+        "install",
+        "network"
+      ]
     },
     {
       "id": "convex-migration-helper",
@@ -285,7 +289,12 @@
         "revision": null,
         "license": null
       },
-      "digest": "sha256:0c75cea5ba800415d71915f095b93d46d84254dd360cd7b5f530278b377d7826"
+      "digest": "sha256:0c75cea5ba800415d71915f095b93d46d84254dd360cd7b5f530278b377d7826",
+      "mentionedEffects": [
+        "install",
+        "network",
+        "deployment-write"
+      ]
     },
     {
       "id": "convex-performance-audit",
@@ -311,7 +320,11 @@
         "revision": null,
         "license": null
       },
-      "digest": "sha256:7c4ee391eb8cc644615f4a263acea3a4ee5735dc2aba29e58bbe4ef48e80f1ee"
+      "digest": "sha256:7c4ee391eb8cc644615f4a263acea3a4ee5735dc2aba29e58bbe4ef48e80f1ee",
+      "mentionedEffects": [
+        "network",
+        "deployment-read"
+      ]
     },
     {
       "id": "convex-create-component",
@@ -338,7 +351,12 @@
         "revision": null,
         "license": null
       },
-      "digest": "sha256:d171ba3326f59925b162652d884a9508d8140b1582058bc47cf138875a2ed9bc"
+      "digest": "sha256:d171ba3326f59925b162652d884a9508d8140b1582058bc47cf138875a2ed9bc",
+      "mentionedEffects": [
+        "install",
+        "network",
+        "deployment-write"
+      ]
     },
     {
       "id": "convex-setup-auth",
@@ -346,10 +364,9 @@
       "path": "skills/convex/convex-setup-auth",
       "entryFile": "SKILL.md",
       "status": "eligible",
-      "activation": "on-request",
+      "activation": "auto",
       "applicability": {
         "taskClasses": [
-          "implement",
           "bootstrap"
         ],
         "stacks": [
@@ -358,7 +375,10 @@
       },
       "effects": [
         "read",
-        "write-project"
+        "write-project",
+        "install",
+        "network",
+        "deployment-write"
       ],
       "provenance": {
         "ownership": "vendor-original",
@@ -366,7 +386,8 @@
         "revision": null,
         "license": null
       },
-      "digest": "sha256:96e26fde45ea9f6521e4a747fc6f7577d1f7d8d75a2e7aaaa29336fcdb011eaf"
+      "digest": "sha256:96e26fde45ea9f6521e4a747fc6f7577d1f7d8d75a2e7aaaa29336fcdb011eaf",
+      "notes": "Installs auth packages, runs the auth initializer and pushes to a dev deployment; limited to explicit bootstrap tasks."
     },
     {
       "id": "convex-quickstart",
@@ -387,7 +408,8 @@
         "read",
         "write-project",
         "install",
-        "network"
+        "network",
+        "deployment-write"
       ],
       "provenance": {
         "ownership": "vendor-original",
@@ -430,10 +452,13 @@
       "digest": "sha256:baa86e0bb620445b1cd21a3ddb08b32d95bbebf6bbb239cea3958efdbd1be6d7",
       "render": {
         "placeholders": [
-          "command_prefix",
-          "scripts_path",
           "ask_instruction",
-          "command_hint"
+          "available_commands",
+          "command_hint",
+          "command_prefix",
+          "config_file",
+          "model",
+          "scripts_path"
         ],
         "hostBindings": {}
       },
@@ -441,7 +466,15 @@
         "pin/unpin write host shortcut files",
         "context writers"
       ],
-      "notes": "Selection is allowed for UI tasks; host export stays blocked until render bindings are verified per host (SK08)."
+      "notes": "Selection is allowed for UI tasks; export needs the NOTICE restored plus verified per-host bindings for every source placeholder (SK08).",
+      "mentionedEffects": [
+        "install",
+        "network",
+        "host-config"
+      ],
+      "exportBlockers": [
+        "NOTICE.md cited by the license line is missing from this copy; restore it from the pinned upstream"
+      ]
     },
     {
       "id": "copywriting",
@@ -642,7 +675,10 @@
         "license": null
       },
       "digest": "sha256:29bfa8e610456d017d5e614efb12cfa86a8d232bd1f91947b75b48882e870140",
-      "statusReason": "GTM-fenced marketing guidance; not part of the minimum engineering set and not exported."
+      "statusReason": "GTM-fenced marketing guidance; not part of the minimum engineering set and not exported.",
+      "mentionedEffects": [
+        "network"
+      ]
     },
     {
       "id": "launch",
@@ -845,7 +881,17 @@
         "license": "repository"
       },
       "digest": "sha256:abe987866b61d54f1eff64ec63b52bd6675b7738832a3d4838507bb06544d37f",
-      "statusReason": "Says independent review is only for high-risk/uncertain work and assumes a fixed Codex coordinator; conflicts with required outside-family review. Replaced by neutral implement-slice contract + host adapter (S04/S10a)."
+      "statusReason": "Says independent review is only for high-risk/uncertain work and assumes a fixed Codex coordinator; conflicts with required outside-family review. Replaced by neutral implement-slice contract + host adapter (S04/S10a).",
+      "render": {
+        "placeholders": [
+          "DESIGN_CONSTRAINTS",
+          "ENV_WRAPPER",
+          "PACKAGE_MANAGER_RULES",
+          "REPO_INVARIANTS",
+          "REPO_NAME"
+        ],
+        "hostBindings": {}
+      }
     },
     {
       "id": "codex-review",
@@ -866,7 +912,13 @@
         "license": "repository"
       },
       "digest": "sha256:756ed1f2c0cfab15b42c4b7ae325d91cc5f777f9eea766db37dc2aaf30c0fe39",
-      "statusReason": "Says routine review needs no second family; conflicts with required outside-family review. Replaced by neutral review-candidate contract + DO adapter (S04)."
+      "statusReason": "Says routine review needs no second family; conflicts with required outside-family review. Replaced by neutral review-candidate contract + DO adapter (S04).",
+      "render": {
+        "placeholders": [
+          "REPO_NAME"
+        ],
+        "hostBindings": {}
+      }
     },
     {
       "id": "codex-computer-use",
@@ -888,7 +940,16 @@
         "license": "repository"
       },
       "digest": "sha256:8e38423927c75d93817000a2590a8f5d7c1e951fda28b3bb2702ceab2efbbb14",
-      "statusReason": "Additional Codex worker route; the initial system uses no extra OpenAI workers or Codex subagents."
+      "statusReason": "Additional Codex worker route; the initial system uses no extra OpenAI workers or Codex subagents.",
+      "render": {
+        "placeholders": [
+          "ENV_WRAPPER",
+          "REPO_INVARIANTS",
+          "REPO_NAME",
+          "VERIFICATION_COMMANDS"
+        ],
+        "hostBindings": {}
+      }
     },
     {
       "id": "composer-implementation",
@@ -910,7 +971,16 @@
         "license": "repository"
       },
       "digest": "sha256:e1cdd4fa12c6cf15ddde151eed17c07e4479355863c4e8fc6e6358e39494710b",
-      "statusReason": "Cursor Composer route is outside the initial Codex/OpenCode + DO matrix."
+      "statusReason": "Cursor Composer route is outside the initial Codex/OpenCode + DO matrix.",
+      "render": {
+        "placeholders": [
+          "PACKAGE_MANAGER_RULES",
+          "REPO_INVARIANTS",
+          "REPO_NAME",
+          "VERIFICATION_COMMANDS"
+        ],
+        "hostBindings": {}
+      }
     },
     {
       "id": "fable-consultation",
@@ -932,7 +1002,15 @@
         "license": "repository"
       },
       "digest": "sha256:ddf6ad38dbf000aabf8d0a4cac1898bb57f87d253b9b1b8d7cea00fffcff883f",
-      "statusReason": "Anthropic route; no default Anthropic calls in the delivered system."
+      "statusReason": "Anthropic route; no default Anthropic calls in the delivered system.",
+      "render": {
+        "placeholders": [
+          "REPO_NAME",
+          "TASK_DOCS_DIR",
+          "TASK_ID"
+        ],
+        "hostBindings": {}
+      }
     },
     {
       "id": "glm-frontend-patch-binding",
@@ -954,7 +1032,16 @@
         "license": "repository"
       },
       "digest": "sha256:2b415788628f900f2056990e1491ee43f0d7c8d0d18c66a432a0fb88e2979eed",
-      "statusReason": "Binding for the experimental GLM runner; outside the initial matrix."
+      "statusReason": "Binding for the experimental GLM runner; outside the initial matrix.",
+      "render": {
+        "placeholders": [
+          "DESIGN_CONSTRAINTS",
+          "REPO_NAME",
+          "REPO_PATH",
+          "VERIFICATION_COMMANDS"
+        ],
+        "hostBindings": {}
+      }
     }
   ]
 }

@@ -71,6 +71,18 @@ assert.match(
   /bootstrap/,
 );
 assert.ok(!ids(plan).includes("to-issues"));
+const authOutsideBootstrap = selectSkills(registry, {
+  taskClass: "implement",
+  stacks: ["convex"],
+  requested: ["convex-setup-auth"],
+});
+assert.match(authOutsideBootstrap.rejected.find((item) => item.id === "convex-setup-auth").reason, /bootstrap/);
+const migration = selectSkills(registry, { taskClass: "migration", stacks: ["convex"], surfaces: ["backend"] });
+assert.deepEqual(
+  migration.selected.find((skill) => skill.id === "convex-migration-helper").requiresPermission,
+  ["install", "network", "deployment-write"],
+  "mentioned deployment commands are surfaced for the dispatcher, not granted",
+);
 
 // SK06/SK07/SK16: requested non-eligible, out-of-profile, removed or unknown skills never load.
 const hostile = selectSkills(registry, {
@@ -100,7 +112,10 @@ assert.deepEqual(checkSkillManifest(registry, { skills: [{ id: "tdd", digest: td
 const stale = checkSkillManifest(registry, {
   skills: [{ id: "gsd" }, { id: "openspec-apply" }, { id: "tdd", digest: "sha256:old" }, { id: "codex-review" }],
 });
-assert.equal(stale.length, 4);
+assert.equal(stale.length, 5);
+assert.ok(stale.some((error) => /codex-review: status blocked/.test(error)));
+assert.ok(stale.some((error) => /codex-review: manifest entry lacks a digest/.test(error)));
+assert.match(checkSkillManifest(registry, { skills: [{ id: "tdd" }] }).join(), /lacks a digest/);
 assert.match(stale[0], /cannot reactivate/);
 
 // SK08: placeholders render with explicit bindings or fail preflight.
@@ -116,6 +131,21 @@ assert.equal(
   false,
 );
 assert.equal(exportPreflight(tdd, "opencode").ok, true);
+const fullBindings = Object.fromEntries(impeccable.render.placeholders.map((key) => [key, "x"]));
+assert.ok(impeccable.render.placeholders.includes("model"), "placeholders come from every source file");
+assert.match(
+  exportPreflight({ ...impeccable, render: { ...impeccable.render, hostBindings: { codex: fullBindings } } }, "codex").reason,
+  /NOTICE/,
+  "missing attribution blocks export even with complete bindings",
+);
+const fourKeyBindings = { command_prefix: "$", scripts_path: "x", ask_instruction: "x", command_hint: "x" };
+assert.match(
+  exportPreflight(
+    { ...impeccable, exportBlockers: [], render: { ...impeccable.render, hostBindings: { codex: fourKeyBindings } } },
+    "codex",
+  ).reason,
+  /available_commands/,
+);
 
 // Synthetic tree for failure modes that the real tree must not exhibit.
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-skill-registry-"));
@@ -136,9 +166,22 @@ try {
   const synthetic = { schemaVersion: 1, discoveryRoots: ["skills"], removed: [], skills: [demo] };
   assert.deepEqual(validateRegistry(synthetic, { repoRoot: temp }), []);
 
-  // SK13: unexpected source change fails integrity.
+  assert.equal(selectSkills(synthetic, { taskClass: "implement" }, { repoRoot: temp }).selected.length, 1);
+
+  // SK13: unexpected source change fails integrity, and selection refuses to load it.
   fs.appendFileSync(path.join(skillDir, "SKILL.md"), "silently refreshed\n");
   assert.match(validateRegistry(synthetic, { repoRoot: temp }).join("\n"), /digest changed/);
+  assert.throws(() => selectSkills(synthetic, { taskClass: "implement" }, { repoRoot: temp }), /digest changed/);
+  demo.digest = skillDigest(temp, "skills/pack/demo");
+
+  // Undeclared install/deployment instructions and placeholders are registry drift.
+  fs.appendFileSync(path.join(skillDir, "SKILL.md"), "Run `npm install left-pad` then `npx convex deploy`. {{host}}\n");
+  demo.digest = skillDigest(temp, "skills/pack/demo");
+  const drift = validateRegistry(synthetic, { repoRoot: temp }).join("\n");
+  assert.match(drift, /instructs install/);
+  assert.match(drift, /instructs deployment-write/);
+  assert.match(drift, /render\.placeholders/);
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: demo\n---\nbody\n");
   demo.digest = skillDigest(temp, "skills/pack/demo");
 
   // Policy keys are rejected: a skill cannot waive review or change the coordinator.

@@ -22,10 +22,32 @@ export const SURFACES = ["backend", "ui", "copy", "docs", "infra"];
 export const COPY_MODES = ["none", "supplied", "author", "edit"];
 export const PROFILES = ["codex-do", "do-strict"];
 
+const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+
 // Effects that routine selection must never trigger implicitly.
 const EXPLICIT_ONLY_EFFECTS = new Set(["github-write", "host-config"]);
 const BOOTSTRAP_ONLY_EFFECTS = new Set(["install", "network"]);
 const OUT_OF_PROFILE_EFFECTS = new Set(["external-model"]);
+export const EFFECTS = [
+  "read",
+  "write-project",
+  "install",
+  "network",
+  "deployment-read",
+  "deployment-write",
+  "github-write",
+  "host-config",
+  "external-model",
+];
+// Command families a skill body can instruct. Each detected family must be declared
+// in `effects` (gates selection) or `mentionedEffects` (returned, never granted).
+const EFFECT_PATTERNS = [
+  ["install", /\b(?:npm (?:install|i)|pnpm add|yarn add|bun add)\s|\bnpx\s+(?!convex\b)[@a-z]/],
+  ["network", /\bnpx\s+[@a-z]|\bcurl\s|\bwget\s/],
+  ["deployment-write", /\bconvex (?:dev|deploy|run|import)\b/],
+  ["deployment-read", /\bconvex (?:insights|logs|data|env list)\b/],
+  ["github-write", /\bgh (?:issue|pr) (?:create|edit|comment)\b/],
+];
 // A registry entry describes guidance; it cannot carry policy authority.
 const FORBIDDEN_ENTRY_KEYS = [
   "waivesReview",
@@ -91,6 +113,29 @@ function discoverSkillFiles(repoRoot, roots) {
     }
   }
   return found;
+}
+
+function textFiles(repoRoot, skillPath) {
+  return listFiles(path.join(repoRoot, skillPath)).filter((file) =>
+    /\.(?:md|mjs|js|ts|json|txt|ya?ml|sh)$/i.test(file),
+  );
+}
+
+export function skillPlaceholders(repoRoot, skillPath) {
+  const found = new Set();
+  for (const file of textFiles(repoRoot, skillPath)) {
+    for (const match of fs.readFileSync(file, "utf8").matchAll(PLACEHOLDER)) found.add(match[1]);
+  }
+  return [...found].sort();
+}
+
+export function detectEffects(repoRoot, skillPath) {
+  const found = new Set();
+  for (const file of textFiles(repoRoot, skillPath)) {
+    const text = fs.readFileSync(file, "utf8");
+    for (const [effect, pattern] of EFFECT_PATTERNS) if (pattern.test(text)) found.add(effect);
+  }
+  return [...found].sort();
 }
 
 function isWithin(child, parent) {
@@ -160,6 +205,16 @@ export function validateRegistry(registry, { repoRoot = defaultRepoRoot, checkDi
     if (checkDigests && entry.digest !== skillDigest(repoRoot, entry.path)) {
       errors.push(`${label}: source digest changed; review the diff and update the registry deliberately`);
     }
+    const declared = new Set([...(entry.effects ?? []), ...(entry.mentionedEffects ?? [])]);
+    for (const effect of declared) if (!EFFECTS.includes(effect)) errors.push(`${label}: unknown effect ${effect}`);
+    for (const effect of detectEffects(repoRoot, entry.path)) {
+      if (!declared.has(effect)) errors.push(`${label}: body instructs ${effect} but the registry does not declare it`);
+    }
+    const placeholders = skillPlaceholders(repoRoot, entry.path);
+    const declaredPlaceholders = [...(entry.render?.placeholders ?? [])].sort();
+    if (placeholders.join(",") !== declaredPlaceholders.join(",")) {
+      errors.push(`${label}: render.placeholders [${declaredPlaceholders}] do not match source [${placeholders}]`);
+    }
   }
 
   const registered = new Set((registry.skills ?? []).map((entry) => entry.path));
@@ -173,7 +228,7 @@ function intersects(left = [], right = []) {
   return left.some((value) => right.includes(value));
 }
 
-export function selectSkills(registry, request) {
+export function selectSkills(registry, request, { repoRoot = defaultRepoRoot } = {}) {
   const taskClass = request.taskClass;
   const surfaces = request.surfaces ?? [];
   const stacks = request.stacks ?? [];
@@ -238,7 +293,18 @@ export function selectSkills(registry, request) {
       reject(`copy mode ${copy} does not call for this guidance`);
       continue;
     }
-    selected.push({ id: entry.id, name: entry.name, path: entry.path, digest: entry.digest });
+    const actualDigest = skillDigest(repoRoot, entry.path);
+    if (actualDigest !== entry.digest) {
+      throw new Error(`${entry.id}: source digest changed since registration; refusing to load unreviewed guidance`);
+    }
+    selected.push({
+      id: entry.id,
+      name: entry.name,
+      path: entry.path,
+      digest: entry.digest,
+      // Mentioned commands still need runtime permission; selection never grants them.
+      requiresPermission: [...(entry.mentionedEffects ?? [])],
+    });
   }
 
   return {
@@ -266,14 +332,13 @@ export function checkSkillManifest(registry, manifest) {
       continue;
     }
     if (entry.status !== "eligible") errors.push(`${item.id}: status ${entry.status}`);
-    if (item.digest && item.digest !== entry.digest) {
+    if (!item.digest) errors.push(`${item.id}: manifest entry lacks a digest; freshness cannot be proven`);
+    else if (item.digest !== entry.digest) {
       errors.push(`${item.id}: manifest digest ${item.digest} does not match registry ${entry.digest}`);
     }
   }
   return errors;
 }
-
-const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 
 export function renderSkillText(text, bindings) {
   const unresolved = new Set();
@@ -288,9 +353,10 @@ export function renderSkillText(text, bindings) {
   return rendered;
 }
 
-export function exportPreflight(entry, host) {
-  const placeholders = entry.render?.placeholders ?? [];
+export function exportPreflight(entry, host, { repoRoot = defaultRepoRoot } = {}) {
+  const placeholders = skillPlaceholders(repoRoot, entry.path);
   if (entry.status !== "eligible") return { ok: false, reason: `status ${entry.status}` };
+  if ((entry.exportBlockers ?? []).length > 0) return { ok: false, reason: entry.exportBlockers.join("; ") };
   if (placeholders.length === 0) return { ok: true };
   const bindings = entry.render?.hostBindings?.[host];
   if (!bindings) return { ok: false, reason: `no verified ${host} render bindings for ${placeholders.join(", ")}` };
