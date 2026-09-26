@@ -269,7 +269,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     duplicateReports: Number.isInteger(value.duplicateReports) && value.duplicateReports >= 0 ? value.duplicateReports : 0,
     reportedSources: normalizedReportedSources(value.reportedSources, normalizedSource),
   };
-  Object.defineProperty(normalized, "dedupKeyExplicit", { value: Boolean(value.dedupKey), enumerable: false, writable: true, configurable: true });
+  Object.defineProperty(normalized, "dedupKeyExplicit", { value: typeof value.dedupKeyExplicit === "boolean" ? value.dedupKeyExplicit : Boolean(value.dedupKey), enumerable: false, writable: true, configurable: true });
   const integrity = normalizedIntegrity(value.integrity);
   if (integrity) normalized.integrity = integrity;
   return normalized;
@@ -391,7 +391,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
     ingest: (items) => (Array.isArray(items) ? items.map(ingestOne) : items?.events && Array.isArray(items.events) ? items.events.map(ingestOne) : ingestOne(items)),
     events: () => [...events.values()].sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId)).map(clone),
     duplicateReports: () => duplicateReports,
-    snapshot: () => ({ format: "ai-os-telemetry-v1", schemaVersion: TELEMETRY_SCHEMA_VERSION, duplicateReports, events: [...events.values()].map(clone) }),
+    snapshot: () => ({ format: "ai-os-telemetry-v1", schemaVersion: TELEMETRY_SCHEMA_VERSION, duplicateReports, events: [...events.values()].map((event) => ({ ...clone(event), dedupKeyExplicit: Boolean(event.dedupKeyExplicit) })) }),
     report: () => buildTelemetryReport({ format: "ai-os-telemetry-v1", schemaVersion: TELEMETRY_SCHEMA_VERSION, duplicateReports, events: [...events.values()] }),
   };
 }

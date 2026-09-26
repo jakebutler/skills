@@ -263,6 +263,13 @@ sparseGeneratedEvents.emit({ kind: "reservation", sessionId: "session-sparse", t
 sparseGeneratedEvents.emit({ kind: "reservation", sessionId: "session-sparse", taskId: "task-sparse", request: { provider: "openai" }, cost: { credits: 2 } });
 assert.equal(sparseGeneratedEvents.report().reconciliation.reservations, 2, "unanchored sparse events do not merge across metadata gaps");
 
+const generatedSnapshotA = createTelemetryLedger();
+generatedSnapshotA.emit({ kind: "settlement", sessionId: "session-snapshot-generated", taskId: "task-snapshot-generated", details: { settlementId: "settled-1" }, cost: { actualCashUsd: 3 } });
+const generatedSnapshotB = createTelemetryLedger();
+generatedSnapshotB.emit({ kind: "settlement", sessionId: "session-snapshot-generated", taskId: "task-snapshot-generated", details: { settlementId: "settled-1" }, request: { provider: "openai" }, cost: { actualCashUsd: 3 } });
+const generatedSnapshotReport = buildTelemetryReport({ events: [...generatedSnapshotA.snapshot().events, ...generatedSnapshotB.snapshot().events] });
+assert.equal(generatedSnapshotReport.reconciliation.settlements, 1, "generated-key provenance survives snapshot re-ingestion");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];
