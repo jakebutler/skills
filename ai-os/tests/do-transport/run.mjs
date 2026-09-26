@@ -6,6 +6,7 @@ import {
   createDoTransport,
   DO_ALLOWED_HOSTS,
   DO_INFERENCE_BASE_URL,
+  EVIDENCE_KINDS,
   FAILURE_CLASSES,
   QUALIFICATION_LEVELS,
   qualificationFingerprint,
@@ -58,14 +59,14 @@ try {
   assert.equal(ok.observedModel, "glm-5.3");
   assert.equal(ok.content, "hello");
   assert.deepEqual(ok.usage, { promptTokens: 11, completionTokens: 7, totalTokens: 18, cachedTokens: null, reasoningTokens: null });
-  assert.deepEqual(ok.effect, { requestSent: true, responseComplete: true, costKnown: true });
+  assert.deepEqual(ok.effect, { requestSent: true, responseComplete: true, usageKnown: true, costKnown: false }, "tokens are not billed cost");
   assert.equal(server.requests.at(-1).body.max_completion_tokens, 64);
   assert.equal(server.requests.at(-1).hasAuth, true);
 
   // Unknown usage stays null, never zero.
   const noUsage = await call("fake-no-usage");
   assert.equal(noUsage.usage.totalTokens, null);
-  assert.equal(noUsage.effect.costKnown, false);
+  assert.equal(noUsage.effect.usageKnown, false);
 
   // Truncation, tools, malformed and structurally invalid responses.
   assert.equal((await call("fake-length")).status, "truncated");
@@ -87,6 +88,35 @@ try {
     assert.notEqual(failed.error.scope, "family");
     assert.ok(FAILURE_CLASSES.includes(failed.error.class));
   }
+
+  // The frozen snapshot that was authorized is what is sent, despite later caller mutation.
+  const mutable = { model: "fake-ok", messages: [{ role: "user", content: "hi" }] };
+  const pending = transport.chat(mutable);
+  mutable.model = "denied-model";
+  mutable.messages.push({ role: "user", content: "smuggled" });
+  assert.equal((await pending).status, "completed");
+  assert.equal(server.requests.at(-1).body.model, "fake-ok");
+  assert.equal(server.requests.at(-1).body.messages.length, 1);
+
+  // Redirects are refused rather than followed outside the allowed host.
+  const redirect = await call("fake-redirect");
+  assert.equal(redirect.status, "failed");
+  assert.match(redirect.error.message, /refused redirect/);
+
+  // Successful records are redacted too.
+  const echoOk = await call("fake-echo-secret-ok");
+  assert.equal(echoOk.status, "completed");
+  assert.ok(!JSON.stringify(echoOk).includes(SECRET));
+
+  // CRLF-delimited SSE, bounded bodies and request-scoped unsupported features.
+  const crlf = await call("fake-crlf-stream", { stream: true });
+  assert.equal(crlf.status, "completed");
+  assert.equal(crlf.content, "hi");
+  const huge = await call("fake-huge");
+  assert.match(huge.error.message, /payload bound/);
+  const unsupported = await call("fake-unsupported-format", { responseFormat: { type: "json_object" } });
+  assert.equal(unsupported.error.class, "capability");
+  assert.equal(unsupported.error.scope, "request", "an unsupported option does not mark the model incapable");
 
   // Secrets never reach records, even when the provider echoes them.
   const echoed = await call("fake-echo-auth");
@@ -137,8 +167,8 @@ try {
   assert.equal(cancelled.effect.requestSent, true, "provider may still have done work");
 
   // Payload bounds.
-  const huge = await call("fake-ok", { messages: [{ role: "user", content: "x".repeat(1_100_000) }] });
-  assert.match(huge.error.message, /payload bound/);
+  const hugeRequest = await call("fake-ok", { messages: [{ role: "user", content: "x".repeat(1_100_000) }] });
+  assert.match(hugeRequest.error.message, /payload bound/);
 
   // Catalog discovery performs no inference and grants no use authority.
   const chatCalls = server.requests.filter((request) => request.path === "/v1/chat/completions").length;
@@ -175,6 +205,12 @@ try {
   );
   entry = recordQualification(entry, { fingerprint, level: "qualified-for-lab", evidence: { kind: "live", ref: "run-1" }, authorization: { envelopeId: "env-1", maxCalls: 20, maxCredits: 5 } });
   assert.equal(qualificationFor(entry, fingerprint).level, "qualified-for-lab");
+  assert.throws(() => recordQualification(entry, { fingerprint, level: "qualified", evidence: { kind: "unknown", ref: "x" } }), /known evidence kind/);
+  assert.throws(() => recordQualification(entry, { fingerprint, level: "qualified", evidence: { kind: "campaign", ref: "c" } }), /campaign id/);
+  assert.throws(() => recordQualification(entry, { fingerprint, level: "qualified-for-lab", evidence: { kind: "campaign", ref: "c", campaignId: "L03-1" }, authorization: { envelopeId: "e", maxCalls: 1, maxCredits: 1 } }), /broad qualification only/);
+  const campaign = recordQualification(entry, { fingerprint, level: "qualified", evidence: { kind: "campaign", ref: "L03 report", campaignId: "L03-1" }, authorization: { envelopeId: "env-2", maxCalls: 200, maxCredits: 50 } });
+  assert.equal(qualificationFor(campaign, fingerprint, { minimumLevel: "qualified" }).evidence.campaignId, "L03-1");
+  assert.deepEqual([...EVIDENCE_KINDS], ["mock", "live", "campaign"]);
   assert.equal(qualificationFor(entry, qualificationFingerprint({ ...fingerprintInput, role: "review" })), null);
   assert.deepEqual([...QUALIFICATION_LEVELS], ["mock-verified", "qualified-for-lab", "qualified"]);
   assert.equal(canInvoke(accessRecord({})).ok, false);

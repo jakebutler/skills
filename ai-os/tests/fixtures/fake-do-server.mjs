@@ -34,6 +34,15 @@ export const DEFAULT_SCENARIOS = {
   "fake-404": () => ({ status: 404, raw: '{"error":"model not found"}' }),
   "fake-echo-auth": (body, request) => ({ status: 400, raw: `bad request; you sent ${request.headers.authorization}` }),
   "fake-hang": () => ({ hang: true }),
+  "fake-redirect": () => ({ status: 307, headers: { Location: "http://127.0.0.2:9/v1/chat/completions" }, raw: "" }),
+  "fake-echo-secret-ok": (body, request) => ({
+    json: completion("glm-5.3", `echo ${request.headers.authorization}`, {
+      toolCalls: [{ id: "c", type: "function", function: { name: "x", arguments: JSON.stringify({ auth: request.headers.authorization }) } }],
+    }),
+  }),
+  "fake-crlf-stream": () => ({ sse: [`data: ${JSON.stringify(delta("kimi-k3", "hi"))}\r\n\r\n`, `data: ${JSON.stringify(delta("kimi-k3", null, "stop"))}\r\n\r\n`, "data: [DONE]\r\n\r\n"] }),
+  "fake-huge": () => ({ raw: JSON.stringify(completion("glm-5.3", "x".repeat(200_000))) }),
+  "fake-unsupported-format": () => ({ status: 400, raw: '{"error":"response_format json_schema is not supported for this model"}' }),
   "fake-stream-ok": () =>
     sse([delta("kimi-k3", "hel"), delta("kimi-k3", "lo"), delta("kimi-k3", null, "stop"), { model: "kimi-k3", choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } }]),
   "fake-stream-cut": () => ({ ...sse([delta("kimi-k3", "hel")], { done: false }), cut: true }),
@@ -77,7 +86,7 @@ export async function startFakeDoServer({ scenarios = {}, models = ["glm-5.3", "
         else response.end();
         return;
       }
-      response.writeHead(result.status ?? 200, { "Content-Type": "application/json" });
+      response.writeHead(result.status ?? 200, { "Content-Type": "application/json", ...(result.headers ?? {}) });
       response.end(result.raw ?? JSON.stringify(result.json));
     });
   });

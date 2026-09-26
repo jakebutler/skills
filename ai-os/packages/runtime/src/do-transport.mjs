@@ -60,12 +60,35 @@ function normalizeUsage(usage) {
   };
 }
 
+const REQUEST_FEATURES = /response_format|json_schema|tools?\b|tool_choice|stream|max_completion_tokens|parameter|field|argument/i;
+
 function classifyHttp(status, body) {
   if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };
   if (status === 402 || status === 429) return { class: "quota", scope: "account", retryable: status === 429 };
   if (status >= 500) return { class: "transport", scope: "endpoint", retryable: true };
-  if (status === 404 || /model|unsupported|not support/i.test(body)) return { class: "capability", scope: "model", retryable: false };
+  // An unsupported option is a request problem; only a missing/unknown model is model-scoped.
+  if (REQUEST_FEATURES.test(body)) return { class: "capability", scope: "request", retryable: false };
+  if (status === 404 || /model/i.test(body)) return { class: "capability", scope: "model", retryable: false };
   return { class: "capability", scope: "request", retryable: false };
+}
+
+// Read a body incrementally and stop at the bound instead of buffering everything.
+async function readBounded(response, maxBytes) {
+  const reader = response.body?.getReader();
+  if (!reader) return { text: "", overflow: false };
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      return { text: null, overflow: true };
+    }
+    chunks.push(chunk.value);
+  }
+  return { text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8"), overflow: false };
 }
 
 function finishStatus(finishReason) {
@@ -86,7 +109,8 @@ function baseRecord(request) {
     usage: normalizeUsage(null),
     error: null,
     // Whether the provider may have done (and billed) work: drives reconciliation.
-    effect: { requestSent: false, responseComplete: false, costKnown: false },
+    // Token usage is not billed cost; cost stays unknown without grounded pricing.
+    effect: { requestSent: false, responseComplete: false, usageKnown: false, costKnown: false },
   };
 }
 
@@ -112,7 +136,7 @@ async function readSse(response, record, maxResponseBytes) {
       await reader.cancel();
       return fail(record, { class: "malformed", scope: "request", retryable: false }, "response exceeded the payload bound");
     }
-    buffer += decoder.decode(chunk.value, { stream: true });
+    buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, "\n");
     let boundary;
     while ((boundary = buffer.indexOf("\n\n")) !== -1) {
       const event = buffer.slice(0, boundary);
@@ -151,7 +175,7 @@ async function readSse(response, record, maxResponseBytes) {
     return fail(record, { class: "interrupted", scope: "endpoint", retryable: false }, "stream ended before a terminal event; completion and cost are uncertain");
   }
   record.effect.responseComplete = true;
-  record.effect.costKnown = record.usage.totalTokens !== null;
+  record.effect.usageKnown = record.usage.totalTokens !== null;
   record.status = finishStatus(record.finishReason);
   return record;
 }
@@ -175,17 +199,21 @@ export function createDoTransport({
   async function send(pathSuffix, init, signal) {
     const secret = credential();
     const timeout = AbortSignal.timeout(timeoutMs);
-    return {
-      secret,
-      response: await fetchImpl(url(pathSuffix), {
-        ...init,
-        headers: { ...(init.headers ?? {}), Authorization: `Bearer ${secret}` },
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      }),
-    };
+    const response = await fetchImpl(url(pathSuffix), {
+      ...init,
+      headers: { ...(init.headers ?? {}), Authorization: `Bearer ${secret}` },
+      // Never follow redirects: the destination must stay inside the allowed scope.
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    return { secret, response };
   }
 
-  async function chat(request, { signal } = {}) {
+  const redirected = (response) => response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
+
+  async function chat(inputRequest, { signal } = {}) {
+    // Authorize and send one frozen snapshot, so later caller mutation cannot change it.
+    const request = Object.freeze(structuredClone(inputRequest));
     const record = baseRecord(request);
     const decision = await authorize(request);
     if (!decision?.ok) {
@@ -212,6 +240,7 @@ export function createDoTransport({
     }
     let secret;
     let response;
+    const clean = (result) => redact(result, [secret]);
     try {
       record.effect.requestSent = true;
       ({ secret, response } = await send("/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: payload }, signal));
@@ -228,24 +257,28 @@ export function createDoTransport({
       return record;
     }
     try {
-      if (!response.ok) {
-        const text = redact(await response.text(), [secret]);
-        return fail(record, classifyHttp(response.status, text), `HTTP ${response.status}: ${text.slice(0, 500)}`);
+      if (redirected(response)) {
+        return clean(fail(record, { class: "transport", scope: "endpoint", retryable: false }, `refused redirect (HTTP ${response.status}) outside the allowed endpoint`));
       }
-      if (request.stream) return await readSse(response, record, maxResponseBytes);
-      const text = await response.text();
-      if (Buffer.byteLength(text) > maxResponseBytes) {
-        return fail(record, { class: "malformed", scope: "request", retryable: false }, "response exceeded the payload bound");
+      if (!response.ok) {
+        const { text, overflow } = await readBounded(response, 64_000);
+        const body = overflow ? "(error body exceeded bound)" : redact(text, [secret]);
+        return clean(fail(record, classifyHttp(response.status, body), `HTTP ${response.status}: ${body.slice(0, 500)}`));
+      }
+      if (request.stream) return clean(await readSse(response, record, maxResponseBytes));
+      const { text, overflow } = await readBounded(response, maxResponseBytes);
+      if (overflow) {
+        return clean(fail(record, { class: "malformed", scope: "request", retryable: false }, "response exceeded the payload bound"));
       }
       let parsed;
       try {
         parsed = JSON.parse(text);
       } catch {
-        return fail(record, { class: "malformed", scope: "endpoint", retryable: true }, "unparseable response body");
+        return clean(fail(record, { class: "malformed", scope: "endpoint", retryable: true }, "unparseable response body"));
       }
       const choice = parsed.choices?.[0];
       if (!choice || !choice.message) {
-        return fail(record, { class: "malformed", scope: "endpoint", retryable: true }, "response has no choice message");
+        return clean(fail(record, { class: "malformed", scope: "endpoint", retryable: true }, "response has no choice message"));
       }
       record.observedModel = parsed.model ?? null;
       record.finishReason = choice.finish_reason ?? null;
@@ -257,21 +290,24 @@ export function createDoTransport({
       }));
       record.usage = normalizeUsage(parsed.usage);
       record.effect.responseComplete = true;
-      record.effect.costKnown = record.usage.totalTokens !== null;
+      record.effect.usageKnown = record.usage.totalTokens !== null;
       record.status = finishStatus(record.finishReason);
-      return record;
+      return clean(record);
     } catch (error) {
       const cancelled = signal?.aborted;
       record.status = cancelled ? "cancelled" : "uncertain";
-      record.error = { class: "interrupted", scope: "endpoint", retryable: false, message: redact(String(error?.message ?? error), [secret]) };
-      return record;
+      record.error = { class: "interrupted", scope: "endpoint", retryable: false, message: String(error?.message ?? error) };
+      return clean(record);
     }
   }
 
   // Catalog discovery: lists models, performs no inference, grants no use authority.
   async function listModels({ signal } = {}) {
     const { secret, response } = await send("/models", { method: "GET" }, signal);
-    const text = redact(await response.text(), [secret]);
+    if (redirected(response)) throw new Error("model listing redirected outside the allowed endpoint");
+    const { text: raw, overflow } = await readBounded(response, maxResponseBytes);
+    if (overflow) throw new Error("model listing exceeded the payload bound");
+    const text = redact(raw, [secret]);
     if (!response.ok) {
       const failure = classifyHttp(response.status, text);
       throw Object.assign(new Error(`model listing failed: HTTP ${response.status}`), { failure });

@@ -45,16 +45,24 @@ export function qualificationFingerprint({ role, task, risk, language, modelId, 
 
 // `evidence.kind` is "mock" or "live". Mock evidence can only reach mock-verified.
 // Live lab prequalification needs an explicit bounded authorization.
+export const EVIDENCE_KINDS = Object.freeze(["mock", "live", "campaign"]);
+
+// mock -> mock-verified only; live lab prequalification -> qualified-for-lab with a
+// bounded envelope; broad qualification only from a formal campaign record (L03).
 export function recordQualification(entry, { fingerprint, level, evidence, authorization = null }) {
   if (!QUALIFICATION_LEVELS.includes(level)) throw new Error(`unknown qualification level ${level}`);
-  if (!evidence?.kind || !evidence?.ref) throw new Error("qualification needs evidence kind and reference");
+  if (!EVIDENCE_KINDS.includes(evidence?.kind) || !evidence?.ref) throw new Error("qualification needs a known evidence kind and reference");
   if (evidence.kind === "mock" && level !== "mock-verified") throw new Error("mock evidence cannot qualify a live route");
+  const bounded = authorization?.envelopeId && Number.isFinite(authorization?.maxCalls) && Number.isFinite(authorization?.maxCredits);
   if (evidence.kind === "live") {
-    if (!authorization?.envelopeId || !Number.isFinite(authorization?.maxCalls) || !Number.isFinite(authorization?.maxCredits)) {
-      throw new Error("live prequalification needs a bounded authorization envelope");
-    }
+    if (!bounded) throw new Error("live prequalification needs a bounded authorization envelope");
     if (level === "qualified") throw new Error("broad qualification comes from a formal campaign (L03), not prequalification");
   }
+  if (evidence.kind === "campaign") {
+    if (level !== "qualified") throw new Error("campaign evidence records broad qualification only");
+    if (!bounded || !evidence.campaignId) throw new Error("campaign qualification needs a campaign id and its authorized envelope");
+  }
+  if (level === "qualified" && evidence.kind !== "campaign") throw new Error("broad qualification needs campaign evidence");
   const record = { fingerprint, level, evidence, authorization, recordedAt: new Date().toISOString() };
   return { ...entry, qualifications: [...entry.qualifications, record] };
 }
