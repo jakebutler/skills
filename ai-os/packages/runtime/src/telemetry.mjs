@@ -376,12 +376,54 @@ function reconciliation(events) {
   }
   const matchedSettlements = new Set();
   const matchedReservations = new Set();
+
+  // Pair each reconciliation bucket independently. Exact inference IDs are
+  // constraints, while an omitted inference ID is a wildcard. Resolve all
+  // unique exact pairs first so a later wildcard settlement cannot consume a
+  // reservation that has a more specific settlement elsewhere in the bucket.
+  const reservationBuckets = new Map();
   for (const reservation of reservations) {
-    const candidates = (settlementBuckets.get(reconciliationKey(reservation)) ?? []).filter((settlement) => !matchedSettlements.has(settlement.eventId)
-      && (!reservation.request.inferenceId || !settlement.request.inferenceId || reservation.request.inferenceId === settlement.request.inferenceId));
-    if (candidates.length === 1) {
+    const key = reconciliationKey(reservation);
+    const bucket = reservationBuckets.get(key) ?? [];
+    bucket.push(reservation);
+    reservationBuckets.set(key, bucket);
+  }
+  const bucketKeys = new Set([...reservationBuckets.keys(), ...settlementBuckets.keys()]);
+  for (const key of bucketKeys) {
+    const bucketReservations = reservationBuckets.get(key) ?? [];
+    const bucketSettlements = settlementBuckets.get(key) ?? [];
+    const pair = (reservation, settlement) => {
       matchedReservations.add(reservation.eventId);
-      matchedSettlements.add(candidates[0].eventId);
+      matchedSettlements.add(settlement.eventId);
+    };
+
+    for (const reservation of bucketReservations) {
+      const inferenceId = reservation.request.inferenceId;
+      if (!inferenceId) continue;
+      const sameReservationId = bucketReservations.filter((candidate) => candidate.request.inferenceId === inferenceId);
+      const sameSettlementId = bucketSettlements.filter((candidate) => candidate.request.inferenceId === inferenceId);
+      if (sameReservationId.length === 1 && sameSettlementId.length === 1) pair(reservation, sameSettlementId[0]);
+    }
+
+    // Continue only while both sides have a forced one-to-one compatible
+    // pair. Ambiguous wildcard relationships remain unresolved rather than
+    // becoming order-dependent matches.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const reservation of bucketReservations) {
+        if (matchedReservations.has(reservation.eventId)) continue;
+        const candidates = bucketSettlements.filter((settlement) => !matchedSettlements.has(settlement.eventId)
+          && (!reservation.request.inferenceId || !settlement.request.inferenceId || reservation.request.inferenceId === settlement.request.inferenceId));
+        if (candidates.length !== 1) continue;
+        const [settlement] = candidates;
+        const reverse = bucketReservations.filter((candidate) => !matchedReservations.has(candidate.eventId)
+          && (!candidate.request.inferenceId || !settlement.request.inferenceId || candidate.request.inferenceId === settlement.request.inferenceId));
+        if (reverse.length === 1) {
+          pair(reservation, settlement);
+          changed = true;
+        }
+      }
     }
   }
   return {

@@ -93,6 +93,16 @@ optionalInference.emit({ kind: "reservation", sessionId: "session-optional", tas
 optionalInference.emit({ kind: "settlement", sessionId: "session-optional", taskId: "task-optional", attemptId: "attempt-optional", inferenceId: "inference-optional", details: { permitId: "permit-optional" }, outcome: "success" });
 assert.equal(optionalInference.report().reconciliation.reconciled, true, "optional inference ids do not break reconciliation");
 
+// Specific inference matches must win before an unspecified settlement is
+// paired; otherwise the result depends on reservation/settlement insertion
+// order and can leave a uniquely reconcilable pair unresolved.
+const constrainedBeforeWildcard = createTelemetryLedger();
+constrainedBeforeWildcard.emit({ kind: "reservation", sessionId: "session-order", taskId: "task-order", attemptId: "attempt-order", inferenceId: "inference-one", details: { permitId: "permit-order" } });
+constrainedBeforeWildcard.emit({ kind: "reservation", sessionId: "session-order", taskId: "task-order", attemptId: "attempt-order", inferenceId: "inference-two", details: { permitId: "permit-order" } });
+constrainedBeforeWildcard.emit({ kind: "settlement", sessionId: "session-order", taskId: "task-order", attemptId: "attempt-order", details: { permitId: "permit-order" }, outcome: "success" });
+constrainedBeforeWildcard.emit({ kind: "settlement", sessionId: "session-order", taskId: "task-order", attemptId: "attempt-order", inferenceId: "inference-one", details: { permitId: "permit-order" }, outcome: "success" });
+assert.equal(constrainedBeforeWildcard.report().reconciliation.reconciled, true, "constrained pairs resolve before wildcard settlements");
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
