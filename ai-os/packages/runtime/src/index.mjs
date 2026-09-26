@@ -8,6 +8,7 @@ export * from "./dispatch.mjs";
 export * from "./do-catalog.mjs";
 export * from "./do-transport.mjs";
 export * from "./families.mjs";
+export * from "./feature-loop.mjs";
 export * from "./hosts.mjs";
 export * from "./instructions.mjs";
 export * from "./lifecycle.mjs";

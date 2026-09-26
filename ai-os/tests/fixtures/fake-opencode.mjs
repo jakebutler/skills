@@ -37,7 +37,14 @@ if (scenario === "spawn-grandchild") {
   emit({ type: "error", error: { name: "APIError", data: { message: "upstream 500" } } });
   process.exit(1);
 } else {
-  write("src/slugify.mjs", scenario === "broken" ? broken : solution);
+  // broken-then-fix: first run writes broken code, later runs (repairs) fix it.
+  let effective = scenario;
+  if (scenario === "broken-then-fix" && process.env.FAKE_OPENCODE_COUNTER) {
+    const count = fs.existsSync(process.env.FAKE_OPENCODE_COUNTER) ? Number(fs.readFileSync(process.env.FAKE_OPENCODE_COUNTER, "utf8")) : 0;
+    fs.writeFileSync(process.env.FAKE_OPENCODE_COUNTER, String(count + 1));
+    effective = count === 0 ? "broken" : "implement";
+  }
+  write("src/slugify.mjs", effective === "broken" ? broken : solution);
   emit({ type: "tool_use", part: { tool: "edit", state: { status: "completed", input: { filePath: "src/slugify.mjs" }, output: "ok" } } });
   if (scenario === "out-of-scope") write("package.json", '{ "name": "tampered" }\n');
   if (scenario === "commit") {

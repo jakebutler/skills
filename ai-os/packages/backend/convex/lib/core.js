@@ -403,6 +403,17 @@ export async function reconcileAttempt(db, principal, { attemptId, observed, evi
   });
 }
 
+// Review findings send a candidate back for a bounded repair: only the coordinator
+// can reopen an awaiting-review task, and it must say why.
+export async function reopenForRepair(db, principal, { taskId, reason, candidateId, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  if (task.state !== "awaiting-review") throw new StateError("invalid-state", `task is ${task.state}`);
+  if (!reason) throw new StateError("invalid-request", "reopening needs a reason");
+  await db.patch(taskId, { state: "open", revision: task.revision + 1, nextAction: `repair: ${reason}`, updatedAt: now });
+  await appendEvent(db, { taskId, scope: task.scope, kind: "reopened-for-repair", data: { reason, candidateId: candidateId ?? null }, now });
+  return { revision: task.revision + 1 };
+}
+
 export async function resolveInspection(db, principal, { taskId, decision, rationale, now }) {
   const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
   if (task.state !== "awaiting-inspection") throw new StateError("invalid-state", `task is ${task.state}`);

@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  bindCoordinator,
+  buildWorkerPacket,
+  createDispatcher,
+  createDoTransport,
+  createProcessExecutor,
+  createProvenance,
+  createSession,
+  DEFAULT_POLICY,
+  observeIdentity,
+  runFeatureLoop,
+  TEST_ENVELOPE_LIMITS,
+} from "../../packages/runtime/src/index.mjs";
+import { makeRoute, QUALIFICATION } from "../fixtures/dispatch-fixture.mjs";
+import { startFakeDoServer } from "../fixtures/fake-do-server.mjs";
+import { createStateAdapter } from "../fixtures/state-adapter.mjs";
+
+const fakeOpenCode = path.resolve(import.meta.dirname, "../fixtures/fake-opencode.mjs");
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-feature-loop-"));
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+// Isolated synthetic project (never product code).
+const source = path.join(root, "lab-project");
+fs.mkdirSync(path.join(source, "src"), { recursive: true });
+fs.mkdirSync(path.join(source, "test"));
+fs.writeFileSync(path.join(source, "package.json"), '{ "name": "lab-project", "private": true, "type": "module" }\n');
+fs.writeFileSync(path.join(source, "src/slugify.mjs"), "export function slugify() {\n  throw new Error(\"todo\");\n}\n");
+fs.writeFileSync(path.join(source, "test/slugify.test.mjs"), 'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { slugify } from "../src/slugify.mjs";\ntest("joins words", () => assert.equal(slugify("Hello World"), "hello-world"));\ntest("trims edges", () => assert.equal(slugify("  -a-  "), "a"));\n');
+git(source, "init", "-q", "-b", "main");
+git(source, "-c", "user.email=l@x", "-c", "user.name=l", "add", ".");
+git(source, "-c", "user.email=l@x", "-c", "user.name=l", "commit", "-qm", "scaffold");
+const baseCommit = git(source, "rev-parse", "HEAD");
+
+const packet = buildWorkerPacket({
+  goal: "Implement slugify in src/slugify.mjs so the public tests pass.",
+  permittedPaths: ["src/**"],
+  focusedChecks: [{ command: ["node", "--test", "--test-reporter=tap", "test/*.test.mjs"], timeoutMs: 30_000, countPattern: "^# tests (\\d+)", minTests: 2 }],
+  limits: { wallMs: 20_000 },
+});
+
+// Scripted outside-family DO reviewer (moonshot-kimi), one mode per test.
+const reviewState = { mode: "clean", calls: 0 };
+const candidateOf = (body) => /Candidate: (\S+)/.exec(body.messages[1].content)[1];
+const reply = (content) => ({ json: { model: "kimi-k3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(content) } }], usage: { prompt_tokens: 900, completion_tokens: 80, total_tokens: 980 } } });
+const server = await startFakeDoServer({
+  scenarios: {
+    "loop-review": (body) => {
+      reviewState.calls += 1;
+      if (reviewState.mode === "down") return { status: 500, raw: "{}" };
+      const clean = { candidateId: candidateOf(body), verdict: "no-findings", findings: [], coverage: { filesReviewed: ["src/slugify.mjs"] }, needsExpansion: [] };
+      if (reviewState.mode === "p1-then-clean" && reviewState.calls === 1) {
+        return reply({ ...clean, verdict: "findings", findings: [{ severity: "P1", title: "unicode input", path: "src/slugify.mjs", line: 2, failure: "non-ASCII letters are dropped", evidence: "[^a-z0-9]" }] });
+      }
+      return reply(clean);
+    },
+  },
+});
+
+async function setup({ scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false } = {}) {
+  reviewState.calls = 0;
+  const coordinatorIdentity = observeIdentity({ host: "codex", sessionId: "codex-session-1", observedModel: "gpt-6-sol", provider: "openai", evidenceSource: "host-session-header" });
+  const provenance = createProvenance("lab-task-1");
+  bindCoordinator(provenance, coordinatorIdentity);
+  const scope = { projectId: "lab-demo", lab: { campaign: "dev-smoke", arm: "codex-do", trial: `t-${Math.random().toString(36).slice(2, 8)}` }, audience: "participant" };
+  const state = await createStateAdapter({ scope, coordinator: { subject: "coordinator@codex-session-1" }, worker: { subject: "worker@opencode" } });
+  const dispatcher = createDispatcher({
+    policy: { ...DEFAULT_POLICY },
+    provenance,
+    envelope: { id: "dev-smoke-fixture", funding: "downstream-do", expiresAt: Date.now() + 3_600_000, limits: { ...TEST_ENVELOPE_LIMITS }, cashFallback: false },
+    currentGeneration: () => state.currentGeneration(),
+  });
+  const session = createSession({ dispatcher, supervisor: { kind: survivesParent ? "detached" : "in-process", survivesParent } });
+  const transport = createDoTransport({ baseUrl: server.baseUrl, credential: () => "dop_v1_looplooplooploop00", allowedHosts: ["127.0.0.1"], allowLoopbackHttp: true, timeoutMs: 2_000, authorize: () => ({ ok: true }) });
+  const counter = path.join(root, `counter-${Math.random()}`);
+  const author = {
+    route: makeRoute("glm-5.3"),
+    model: "glm-5.3",
+    qualification: QUALIFICATION,
+    executor: createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_COUNTER: counter } }),
+  };
+  const reviewers = reviewerModels.map((model) => ({ route: { ...makeRoute(model, { role: "review", host: "do-transport" }), model: "loop-review" }, qualification: QUALIFICATION }));
+  const run = () =>
+    runFeatureLoop({
+      task: { id: "lab-task-1", scope, title: "slugify", acceptance: ["public tests pass"] },
+      packet,
+      sourceRepo: source,
+      baseCommit,
+      policy: { ...DEFAULT_POLICY },
+      provenance,
+      dispatcher,
+      session,
+      state,
+      workerSession: { subject: "worker@opencode", sessionId: "opencode-worker-1" },
+      author,
+      reviewers,
+      transport,
+      guidance: ["tdd"],
+      root,
+    });
+  return { run, provenance, dispatcher, session, state };
+}
+
+try {
+  // Complete loop: writer -> checks -> frozen candidate -> outside-family review -> checkpoint.
+  {
+    const { run, dispatcher, state, provenance } = await setup();
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.equal(report.reservedReviewerFamily, "moonshot-kimi");
+    assert.deepEqual(report.candidate.changedFiles, ["src/slugify.mjs"]);
+    assert.equal(report.reviews.at(-1).status, "no-findings");
+    assert.equal(report.readiness.ready, true);
+    // The shared checkpoint names exactly the reviewed candidate.
+    assert.equal(report.checkpoint.source.patchHash, report.candidate.patchHash);
+    const events = await state.events(report.sharedTaskId);
+    assert.ok(["task-created", "assigned", "claimed", "entered", "finalized"].every((kind) => events.some((event) => event.kind === kind)));
+    const stored = state.dump();
+    assert.equal(stored.reviews[0].candidateId, report.candidate.id);
+    const checkpointArtifact = stored.artifacts.find((artifact) => artifact.kind === "checkpoint");
+    assert.equal(JSON.parse(checkpointArtifact.inline).source.patchHash, report.candidate.patchHash);
+    // Every delegated model call was an approved DO family; the coordinator is the only OpenAI identity.
+    assert.deepEqual([...new Set(dispatcher.permits().flatMap((permit) => permit.families))].sort(), ["moonshot-kimi", "zai-glm"]);
+    assert.equal(provenance.epochs.length, 1);
+    assert.equal(git(source, "rev-parse", "HEAD"), baseCommit, "the source project is untouched");
+  }
+
+  // Review finds a P1: one bounded repair, re-review of the new candidate.
+  {
+    reviewState.mode = "p1-then-clean";
+    const { run, dispatcher } = await setup();
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.deepEqual(report.attempts.map((attempt) => attempt.kind), ["initial", "repair"]);
+    assert.deepEqual(report.reviews.map((review) => review.status), ["findings", "no-findings"]);
+    assert.equal(dispatcher.usage().repairs, 1);
+    reviewState.mode = "clean";
+  }
+
+  // Failing focused checks: one repair round, then ready.
+  {
+    const { run } = await setup({ scenario: "broken-then-fix" });
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.deepEqual(report.attempts.map((attempt) => attempt.status), ["failed-checks", "candidate-ready"]);
+  }
+
+  // Reviewer unavailable: a blocker, never a pass.
+  {
+    reviewState.mode = "down";
+    const { run } = await setup();
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /no eligible outside-family review/);
+    assert.equal(report.checkpoint.stopReason, "blocked");
+    reviewState.mode = "clean";
+  }
+
+  // Worker failure, incomplete output and unverified identity are blockers.
+  for (const [scenario, pattern] of [["error", /writer result incomplete/], ["no-final", /writer result incomplete/], ["no-identity", /identity is unverified/], ["out-of-scope", /writer result rejected/]]) {
+    const { run } = await setup({ scenario });
+    const report = await run();
+    assert.equal(report.status, "blocked", scenario);
+    assert.match(report.blockers.join(), pattern, scenario);
+  }
+
+  // No outside family left: blocked before any writer is dispatched.
+  {
+    const { run, dispatcher } = await setup({ reviewers: ["glm-5.3-flash"] });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers[0], /reviewer reservation failed/);
+    assert.equal(dispatcher.permits().length, 0);
+  }
+
+  // Coordinator closes mid-attempt without a surviving supervisor: interrupted, uncertain.
+  {
+    const { run, session, dispatcher, state } = await setup({ scenario: "hang" });
+    setTimeout(() => session.close(), 300);
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /interrupted/);
+    assert.ok(dispatcher.permits().some((permit) => permit.state === "uncertain"));
+    assert.ok(report.checkpoint.uncertainEffects.length >= 1);
+    const attempts = state.dump().attempts;
+    assert.equal(attempts[0].state, "entered-unknown", "shared attempt awaits reconciliation");
+  }
+} finally {
+  await server.close();
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log("feature loop fixtures passed (fake OpenCode + fake DO + in-memory shared state; not a live run)");

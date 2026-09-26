@@ -94,8 +94,12 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
           attempt.status = "draining";
           admitted.push(attempt.attemptId);
         } else {
+          // Nothing will supervise it after the coordinator exits: stop it now.
           markUncertain(attempt, "interrupted");
           interrupted.push(attempt.attemptId);
+          try {
+            Promise.resolve(attempt.cancel?.()).catch(() => {});
+          } catch {}
         }
       }
     }

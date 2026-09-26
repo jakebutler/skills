@@ -15,6 +15,7 @@ import {
   migrateScopeKeys,
   MAX_INLINE_ARTIFACT_BYTES,
   reconcileAttempt,
+  reopenForRepair,
   recordArtifact,
   recordDecision,
   recordReview,
@@ -230,6 +231,13 @@ assert.equal(finalized.accepted, true);
 assert.equal(finalized.state, "awaiting-review");
 assert.deepEqual(await run((tx) => finalizeAttempt(tx, workerB, { attemptId: second.attemptId, generation: 2, outcome: "succeeded", result: { patchSha: "b".repeat(64) }, nextAction: "review", idempotencyKey: "fin-b", now })), finalized);
 await assert.rejects(() => run((tx) => finalizeAttempt(tx, workerB, { attemptId: second.attemptId, generation: 2, outcome: "failed", result: {}, idempotencyKey: "fin-b", now })), code(/idempotency-mismatch/));
+
+// Review findings reopen an awaiting-review task only through the coordinator.
+await assert.rejects(() => run((tx) => reopenForRepair(tx, workerB, { taskId, reason: "x", now })), code(/forbidden/));
+await assert.rejects(() => run((tx) => reopenForRepair(tx, coordinator, { taskId, now })), code(/invalid-request/));
+assert.ok((await run((tx) => reopenForRepair(tx, coordinator, { taskId, reason: "P1 finding", candidateId: "cand-x", now }))).revision);
+assert.equal((await run((tx) => getTask(tx, coordinator, taskId))).state, "open");
+await assert.rejects(() => run((tx) => reopenForRepair(tx, coordinator, { taskId, reason: "again", now })), code(/invalid-state/));
 
 // A lapsed entered owner discovered at claim time also blocks the successor.
 const other = await run((tx) => createTask(tx, coordinator, { scope: scopeA, title: "footer", idempotencyKey: "create-2", now }));

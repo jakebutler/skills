@@ -41,6 +41,10 @@ export const reconcileAttempt = mutation({
   args: { attemptId: v.string(), observed: v.string(), evidence: v.string(), idempotencyKey: v.string() },
   handler: guarded((ctx, args, principal, now) => core.reconcileAttempt(ctx.db, principal, { ...args, now })),
 });
+export const reopenForRepair = mutation({
+  args: { taskId: v.string(), reason: v.string(), candidateId: v.optional(v.string()) },
+  handler: guarded((ctx, args, principal, now) => core.reopenForRepair(ctx.db, principal, { ...args, now })),
+});
 export const resolveInspection = mutation({
   args: { taskId: v.string(), decision: v.string(), rationale: v.string() },
   handler: guarded((ctx, args, principal, now) => core.resolveInspection(ctx.db, principal, { ...args, now })),
