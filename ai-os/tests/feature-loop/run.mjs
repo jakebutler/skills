@@ -133,6 +133,8 @@ try {
     assert.equal(report.readiness.ready, true);
     assert.ok(report.telemetry.eventCount >= 6);
     assert.equal(report.telemetry.reconciliation.reconciled, true);
+    assert.ok(report.telemetry.evidence.events.some((event) => event.kind === "settlement" && event.usageReturned.totalTokens === 3000));
+    assert.ok(report.telemetry.evidence.events.some((event) => event.kind === "settlement" && event.cost.cashEquivalentUsd === 0.0042));
     assert.ok(report.checkpoint.telemetry.events.length >= 6);
     // The shared checkpoint names exactly the reviewed candidate.
     assert.equal(report.checkpoint.source.patchHash, report.candidate.patchHash);

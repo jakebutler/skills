@@ -67,6 +67,21 @@ const DETAIL_KEYS = Object.freeze([
   "settlementId",
   "status",
 ]);
+const KIND_PRIORITY = Object.freeze({
+  unknown: 0,
+  "provider-observation": 1,
+  heartbeat: 2,
+  "generated-doc": 2,
+  reservation: 3,
+  attempt: 4,
+  settlement: 4,
+  task: 5,
+  change: 5,
+  repair: 5,
+  review: 5,
+  defect: 5,
+  intervention: 5,
+});
 
 const finiteOrNull = (value) => (Number.isFinite(value) ? Number(value) : null);
 const safeId = (value) => {
@@ -140,6 +155,24 @@ function normalizeChoice(value, allowed) {
   return allowed.includes(value) ? value : "unknown";
 }
 
+function normalizedReportedSources(value, fallback) {
+  if (!Array.isArray(value) || !value.length) return [fallback];
+  return value.map(normalizeSource);
+}
+
+function normalizedIntegrity(value) {
+  if (!value || typeof value !== "object" || !Array.isArray(value.conflicts)) return null;
+  const conflicts = value.conflicts.filter((item) => typeof item === "string" && item.length <= 256);
+  return conflicts.length ? { conflicts: [...new Set(conflicts)] } : null;
+}
+
+function canonicalKind(left, right) {
+  const leftRank = KIND_PRIORITY[left] ?? 3;
+  const rightRank = KIND_PRIORITY[right] ?? 3;
+  if (leftRank !== rightRank) return leftRank > rightRank ? left : right;
+  return left.localeCompare(right) <= 0 ? left : right;
+}
+
 export function normalizeTelemetryEvent(input, { now = () => Date.now(), source = null, policyVersion = "unknown" } = {}) {
   const value = input && typeof input === "object" ? input : {};
   const normalizedSource = normalizeSource(value.source ?? source);
@@ -162,7 +195,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
   const dedupKey = safeId(value.dedupKey)
     ?? (inferenceId ? `inference:${inferenceId}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
   const eventId = safeId(value.eventId) ?? digest(`event-id:${dedupKey}:${normalizedSource.name}:${value.at ?? "unknown"}`);
-  return {
+  const normalized = {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     eventId,
     dedupKey,
@@ -182,9 +215,12 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     time: metricObject(value.time, TIME_KEYS),
     outcome: safeId(value.outcome),
     details,
-    duplicateReports: 0,
-    reportedSources: [normalizedSource],
+    duplicateReports: Number.isInteger(value.duplicateReports) && value.duplicateReports >= 0 ? value.duplicateReports : 0,
+    reportedSources: normalizedReportedSources(value.reportedSources, normalizedSource),
   };
+  const integrity = normalizedIntegrity(value.integrity);
+  if (integrity) normalized.integrity = integrity;
+  return normalized;
 }
 
 function mergeValues(left, right, path, conflicts) {
@@ -202,9 +238,11 @@ function mergeValues(left, right, path, conflicts) {
 function mergeEvent(left, right) {
   const conflicts = [];
   const merged = mergeValues(left, right, "event", conflicts);
+  merged.kind = canonicalKind(left.kind, right.kind);
   merged.duplicateReports = (left.duplicateReports ?? 0) + 1 + (right.duplicateReports ?? 0);
   merged.reportedSources = [...new Map([...left.reportedSources, ...right.reportedSources].map((item) => [`${item.kind}:${item.name}:${item.version}`, item])).values()];
-  if (conflicts.length) merged.integrity = { ...(left.integrity ?? {}), conflicts: [...new Set([...(left.integrity?.conflicts ?? []), ...conflicts])] };
+  const allConflicts = [...new Set([...(left.integrity?.conflicts ?? []), ...(right.integrity?.conflicts ?? []), ...conflicts])];
+  if (allConflicts.length) merged.integrity = { conflicts: allConflicts };
   return merged;
 }
 
@@ -249,8 +287,19 @@ function summarizeGroup(events) {
     events: events.length,
     usageRequested: metricSet(events, "usageRequested", USAGE_KEYS),
     usageReturned: metricSet(events, "usageReturned", USAGE_KEYS),
-    cost: metricSet(events, "cost", COST_KEYS),
+    cost: lifecycleCost(events),
     time: metricSet(events, "time", TIME_KEYS),
+  };
+}
+
+function lifecycleCost(events) {
+  const byKind = (kind) => metricSet(events.filter((event) => event.kind === kind), "cost", COST_KEYS);
+  return {
+    reserved: byKind("reservation"),
+    attempted: byKind("attempt"),
+    settled: byKind("settlement"),
+    observed: byKind("provider-observation"),
+    other: metricSet(events.filter((event) => !["reservation", "attempt", "settlement", "provider-observation"].includes(event.kind)), "cost", COST_KEYS),
   };
 }
 
@@ -286,7 +335,7 @@ export function buildTelemetryReport(input) {
   if (input && typeof input.report === "function" && typeof input.events === "function") return input.report();
   const supplied = input && typeof input === "object" && !Array.isArray(input) ? input : { events: input ?? [] };
   const ledger = createTelemetryLedger();
-  ledger.ingest(supplied.events ?? []);
+  ledger.ingest(supplied.events ?? (supplied.kind ? [supplied] : []));
   const allEvents = ledger.events();
   const progressEvents = allEvents.filter((event) => !NON_PROGRESS_KINDS.includes(event.kind));
   const ignoredEventCount = allEvents.length - progressEvents.length;
@@ -316,7 +365,7 @@ export function buildTelemetryReport(input) {
     duplicateReports: Number(supplied.duplicateReports ?? 0) + ledger.duplicateReports(),
     scopeCount: new Set(allEvents.map((event) => JSON.stringify(event.scope))).size,
     usage: { requested: metricSet(progressEvents, "usageRequested", USAGE_KEYS), returned: metricSet(progressEvents, "usageReturned", USAGE_KEYS) },
-    cost: metricSet(progressEvents, "cost", COST_KEYS),
+    cost: lifecycleCost(progressEvents),
     time: metricSet(progressEvents, "time", TIME_KEYS),
     purposeTotals: grouped(progressEvents, "purpose"),
     fundingTotals: grouped(progressEvents, "funding"),
@@ -345,7 +394,10 @@ export function buildTelemetryReport(input) {
 export function parseTelemetryInput(text) {
   if (typeof text !== "string") throw new Error("telemetry input must be text");
   try {
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) return { events: parsed };
+    if (parsed && typeof parsed === "object" && parsed.kind) return { events: [parsed] };
+    return parsed;
   } catch {
     const events = text.split(/\r?\n/).filter(Boolean).map((line, index) => {
       try {

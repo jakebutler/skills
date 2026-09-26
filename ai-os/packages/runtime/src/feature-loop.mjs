@@ -85,11 +85,17 @@ export async function runFeatureLoop({
     inputTokens: Number.isFinite(usage?.input) ? usage.input : usage?.inputTokens,
     outputTokens: Number.isFinite(usage?.output) ? usage.output : usage?.outputTokens,
     reasoningTokens: usage?.reasoningTokens,
-    totalTokens: usage?.totalTokens,
+    totalTokens: Number.isFinite(usage?.totalTokens)
+      ? usage.totalTokens
+      : Number.isFinite(usage?.tokens)
+        ? usage.tokens
+        : Number.isFinite(usage?.input) && Number.isFinite(usage?.output)
+          ? usage.input + usage.output
+          : null,
   });
   const costReturned = (usage) => ({
     credits: usage?.credits,
-    cashEquivalentUsd: usage?.cashEquivalentUsd,
+    cashEquivalentUsd: Number.isFinite(usage?.cashEquivalentUsd) ? usage.cashEquivalentUsd : usage?.costUsd,
     actualCashUsd: usage?.actualCashUsd,
   });
 
@@ -151,7 +157,7 @@ export async function runFeatureLoop({
     const interrupted = !["running", "draining"].includes(status);
     return { value, permitId: permit.id, attemptId, interrupted, status, startedAt, role, route, estimate };
   }
-  const settle = (run, outcome, usage) => {
+  const settle = (run, outcome, usage, telemetryUsage = usage) => {
     if (!run.interrupted) session.finish(run.attemptId, { outcome, usage });
     telemetryLedger.emit({
       source: telemetrySource,
@@ -165,8 +171,8 @@ export async function runFeatureLoop({
       funding: fundingFor(run.route),
       resourceCategory: resourceCategoryFor(run.route, run.role),
       request: { host: run.route.host, provider: run.route.provider, model: run.route.identity.observedModel, family: run.route.identity.family },
-      usageReturned: usageReturned(usage),
-      cost: costReturned(usage),
+      usageReturned: usageReturned(telemetryUsage),
+      cost: costReturned(telemetryUsage),
       time: { latencyMs: Number.isFinite(run.startedAt) ? Math.max(0, now() - run.startedAt) : null },
       outcome,
       details: { permitId: run.permitId, settlementId: run.permitId, role: run.role, status: outcome },
@@ -238,7 +244,14 @@ export async function runFeatureLoop({
     const result = writer.value;
     report.attempts.push({ round, kind, status: result.status, files: result.files ?? [], identity: result.identity?.observedModel ?? null, usage: result.usage, problems: result.problems ?? [] });
     const outcome = result.status === "candidate-ready" ? "success" : result.status === "failed-checks" ? "failure" : "uncertain";
-    settle(writer, outcome, result.usage?.reported ? { tokens: result.usage.input + result.usage.output, credits: result.usage.costUsd } : null);
+    const runtimeUsage = result.usage?.reported ? { tokens: result.usage.input + result.usage.output } : null;
+    const telemetryUsage = result.usage?.reported ? {
+      inputTokens: result.usage.input,
+      outputTokens: result.usage.output,
+      totalTokens: result.usage.input + result.usage.output,
+      cashEquivalentUsd: result.usage.costUsd,
+    } : null;
+    settle(writer, outcome, runtimeUsage, telemetryUsage);
 
     if (outcome !== "uncertain" && !writer.interrupted) {
       const finalized = await state.finalizeAttempt({ attemptId: claim.attemptId, generation: claim.generation, outcome: outcome === "success" ? "succeeded" : "failed", result: { status: result.status, patchHash: result.patchHash ?? null }, identities: { author: result.identity?.observedModel ?? null }, nextAction: outcome === "success" ? "review" : "repair or coordinator inspection", idempotencyKey: `finalize-${task.id}-${round}` });
@@ -289,8 +302,9 @@ export async function runFeatureLoop({
         continue;
       }
       const reviewed = reviewRun.value;
-      const usage = reviewed.usage?.totalTokens ? { tokens: reviewed.usage.totalTokens } : null;
-      settle(reviewRun, reviewed.status === "timeout" ? "uncertain" : ["no-findings", "findings"].includes(reviewed.status) ? "success" : "failure", usage);
+      const runtimeUsage = reviewed.usage?.totalTokens ? { tokens: reviewed.usage.totalTokens } : null;
+      const telemetryUsage = reviewed.usage?.totalTokens ? { totalTokens: reviewed.usage.totalTokens } : null;
+      settle(reviewRun, reviewed.status === "timeout" ? "uncertain" : ["no-findings", "findings"].includes(reviewed.status) ? "success" : "failure", runtimeUsage, telemetryUsage);
       report.reviews.push({ reviewer: reviewer.route.id, status: reviewRun.interrupted ? "interrupted" : reviewed.status, findings: reviewed.findings.length, problems: reviewed.problems ?? [] });
       if (reviewRun.interrupted) return finish(block("review interrupted (close or cancel); no readiness"));
       reviewsOfCandidates.push(reviewed);

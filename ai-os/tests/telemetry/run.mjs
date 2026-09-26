@@ -57,6 +57,23 @@ assert.doesNotMatch(JSON.stringify(deduped[0]), /private prompt|private transcri
 assert.equal(deduped[0].source.name, "fixture", "the first source remains authoritative while reports are retained");
 assert.equal(deduped[0].reportedSources.length, 2);
 
+// Provider observations may arrive before the host attempt without erasing the
+// attempt denominator.
+const reversed = createTelemetryLedger({ now: () => 100 });
+reversed.emit({ kind: "provider-observation", inferenceId: "reversed-1", at: 1, source: { name: "provider" } });
+reversed.emit({ kind: "attempt", inferenceId: "reversed-1", at: 2, outcome: "success" });
+assert.equal(reversed.events()[0].kind, "attempt");
+assert.equal(reversed.report().attempts.denominator, 1);
+
+// A report rebuilt from an already-deduplicated ledger retains source and
+// integrity evidence rather than normalizing it away.
+const conflicting = createTelemetryLedger();
+conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "host" }, details: { status: "first" } });
+conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "provider" }, details: { status: "second" } });
+const conflictReport = conflicting.report();
+assert.equal(conflictReport.evidence.events[0].reportedSources.length, 2);
+assert.ok(conflictReport.evidence.events[0].integrity.conflicts.includes("event.details.status"));
+
 ledger.ingest([
   { kind: "reservation", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 0, resourceCategory: "downstream-credits", cost: { credits: 1 } },
   { kind: "settlement", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 3_600_000, resourceCategory: "actual-cash", cost: { actualCashUsd: 0.25 } },
@@ -73,10 +90,11 @@ assert.equal(report.reviews.precision, 0.5);
 assert.equal(report.reviews.perAcceptedChange, 1);
 assert.equal(report.ignoredNonProgressEvents, 1);
 assert.equal(report.attempts.acceptedChangesPerHour.value, 1);
-assert.equal(report.cost.cashEquivalentUsd.total, null);
-assert.equal(report.cost.actualCashUsd.total, 0.25);
-assert.equal(report.resourceTotals["actual-cash"].cost.actualCashUsd.total, 0.25);
-assert.equal(report.resourceTotals["downstream-credits"].cost.credits.total, 2, "reservation and attempt estimates remain visible as separate events");
+assert.equal(report.cost.settled.cashEquivalentUsd.total, null);
+assert.equal(report.cost.settled.actualCashUsd.total, 0.25);
+assert.equal(report.resourceTotals["actual-cash"].cost.settled.actualCashUsd.total, 0.25);
+assert.equal(report.resourceTotals["downstream-credits"].cost.reserved.credits.total, 1);
+assert.equal(report.resourceTotals["downstream-credits"].cost.attempted.credits.total, 1);
 assert.equal(report.evidence.redaction, "allowlist-details-v1");
 
 const normalized = normalizeTelemetryEvent({ kind: "attempt", at: 7, usageRequested: { totalTokens: "not-a-number" } });
@@ -94,6 +112,7 @@ assert.match(html, /&lt;|AI OS telemetry report/);
 assert.throws(() => renderTelemetryReport(report, "csv"), /unknown telemetry format/);
 assert.deepEqual(parseTelemetryInput(json).format, "ai-os-telemetry-report-v1");
 assert.equal(parseTelemetryInput('{"kind":"attempt"}\n{"kind":"review"}').events.length, 2);
+assert.equal(buildTelemetryReport(parseTelemetryInput('{"kind":"attempt","outcome":"success"}')).attempts.denominator, 1);
 
 const cliInput = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-telemetry-cli-")), "events.jsonl");
 fs.writeFileSync(cliInput, '{"kind":"attempt","at":1,"outcome":"success"}\n');
