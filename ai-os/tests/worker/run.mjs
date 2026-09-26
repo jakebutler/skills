@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  buildWorkerPacket,
+  collectPatch,
+  createProcessExecutor,
+  createSession,
+  identityFromExport,
+  opencodeArgs,
+  parseOpenCodeEvents,
+  prepareWorkspace,
+  runChecks,
+  runWorker,
+  WORKER_RESULT_STATUSES,
+  workerOpenCodeConfig,
+} from "../../packages/runtime/src/index.mjs";
+import { dispatchFixture, makeRoute } from "../fixtures/dispatch-fixture.mjs";
+
+const fakeOpenCode = path.resolve(import.meta.dirname, "../fixtures/fake-opencode.mjs");
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-worker-test-"));
+const log = path.join(root, "fake-opencode.log");
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+// A small isolated lab project with a public test.
+const source = path.join(root, "source-project");
+fs.mkdirSync(path.join(source, "src"), { recursive: true });
+fs.mkdirSync(path.join(source, "test"));
+fs.writeFileSync(path.join(source, "package.json"), '{ "name": "lab-project", "private": true, "type": "module" }\n');
+fs.writeFileSync(path.join(source, "src/slugify.mjs"), "export function slugify() {\n  throw new Error(\"todo\");\n}\n");
+fs.writeFileSync(
+  path.join(source, "test/slugify.test.mjs"),
+  'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { slugify } from "../src/slugify.mjs";\ntest("joins words", () => assert.equal(slugify("Hello World"), "hello-world"));\ntest("trims edges", () => assert.equal(slugify("  -a-  "), "a"));\n',
+);
+git(source, "init", "-q", "-b", "main");
+git(source, "-c", "user.email=l@x", "-c", "user.name=l", "add", ".");
+git(source, "-c", "user.email=l@x", "-c", "user.name=l", "commit", "-qm", "scaffold");
+const baseCommit = git(source, "rev-parse", "HEAD");
+
+const packet = buildWorkerPacket({
+  goal: "Implement slugify in src/slugify.mjs so the public tests pass.",
+  contract: "slugify(text): lowercase, non-alphanumeric runs become '-', trimmed of '-'.",
+  exclusions: ["do not edit tests or package.json"],
+  permittedPaths: ["src/**"],
+  focusedChecks: [{ command: ["node", "--test", "--test-reporter=tap", "test/"], timeoutMs: 30_000, countPattern: "^# tests (\\d+)", minTests: 2 }],
+  limits: { wallMs: 20_000 },
+  stopConditions: ["the contract is ambiguous"],
+});
+// node --test with a directory argument needs a glob in current Node versions.
+packet.focusedChecks[0].command = ["node", "--test", "--test-reporter=tap", "test/*.test.mjs"];
+assert.throws(() => buildWorkerPacket({ goal: "x", permittedPaths: [], focusedChecks: [], limits: {} }), /permittedPaths required/);
+assert.match(packet.packetHash, /^[0-9a-f]{64}$/);
+
+const executorFor = (scenario, extraEnv = {}) =>
+  createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_LOG: log, ...extraEnv } });
+async function attempt(scenario, { limits, extraEnv, signal } = {}) {
+  const workspace = prepareWorkspace({ sourceRepo: source, baseCommit, root });
+  const result = await runWorker({ packet: limits ? { ...packet, limits } : packet, workspace, model: "glm-5.3", executor: executorFor(scenario, extraEnv), signal, root });
+  return { workspace, result };
+}
+
+try {
+  process.env.AI_OS_CANARY_SECRET = "dop_v1_canarycanarycanary000";
+
+  // Success: real edits, the runner's own checks, identity from the host export.
+  const { workspace, result } = await attempt("implement");
+  assert.equal(result.status, "candidate-ready", JSON.stringify(result.problems ?? result.checks));
+  assert.deepEqual(result.files, ["src/slugify.mjs"]);
+  assert.equal(result.checks[0].tests, 2);
+  assert.equal(result.checks[0].passed, true);
+  assert.equal(result.identity.verified, true);
+  assert.equal(result.identity.observedModel, "glm-5.3");
+  assert.deepEqual(result.identity.families, ["zai-glm"]);
+  assert.equal(result.usage.reported, true);
+  assert.equal(result.usage.input, 2400);
+  assert.equal(result.baseCommit, baseCommit);
+  assert.match(result.patch, /toLowerCase/);
+  // The source project is never the workspace and stays untouched.
+  assert.notEqual(workspace.dir, source);
+  assert.equal(git(source, "status", "--porcelain"), "");
+  assert.equal(git(source, "rev-parse", "HEAD"), baseCommit);
+
+  // Invocation is isolated: restricted config, no plugins, no inherited secrets.
+  const invocation = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).find((entry) => entry.args[0] === "run");
+  assert.ok(invocation.args.includes("--pure"));
+  assert.deepEqual(invocation.args.slice(invocation.args.indexOf("-m"), invocation.args.indexOf("-m") + 2), ["-m", "digitalocean/glm-5.3"]);
+  assert.deepEqual(invocation.config.enabled_providers, ["digitalocean"]);
+  assert.equal(invocation.config.permission.webfetch, "deny");
+  assert.ok(!invocation.env.includes("AI_OS_CANARY_SECRET"), "parent secrets are not inherited");
+  assert.ok(invocation.env.includes("OPENCODE_CONFIG") && invocation.env.includes("XDG_CONFIG_HOME"));
+
+  // Failures are typed; the worker's claims are not evidence.
+  assert.equal((await attempt("broken")).result.status, "failed-checks");
+  const noFinal = (await attempt("no-final")).result;
+  assert.equal(noFinal.status, "incomplete");
+  assert.match(noFinal.problems[0], /no final step_finish/);
+  const outside = (await attempt("out-of-scope")).result;
+  assert.equal(outside.status, "rejected");
+  assert.match(outside.problems[0], /outside permitted paths: package\.json/);
+  const moved = (await attempt("commit")).result;
+  assert.equal(moved.status, "rejected");
+  assert.match(moved.problems[0], /HEAD moved/);
+  const errored = (await attempt("error")).result;
+  assert.equal(errored.status, "incomplete");
+  assert.match(errored.problems.join(), /APIError: upstream 500/);
+  const timedOut = (await attempt("hang", { limits: { wallMs: 400 } })).result;
+  assert.equal(timedOut.status, "incomplete");
+  assert.match(timedOut.problems[0], /wall-clock/);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 200);
+  assert.equal((await attempt("hang", { signal: controller.signal })).result.status, "interrupted");
+  const anonymous = (await attempt("no-identity")).result;
+  assert.equal(anonymous.status, "candidate-ready");
+  assert.equal(anonymous.identity.verified, false, "without host identity evidence the author stays unverified");
+
+  // Unit-level contracts.
+  assert.equal(identityFromExport({ messages: [{ info: { modelID: "glm-5.3", providerID: "digitalocean" } }, { info: { modelID: "kimi-k3", providerID: "digitalocean" } }] }).verified, false, "mixed models are not one identity");
+  const parsed = parseOpenCodeEvents('{"type":"step_start","sessionID":"s"}\nnot json\n{"type":"step_finish","sessionID":"s","part":{"reason":"stop","tokens":{"input":1}}}\n');
+  assert.equal(parsed.malformedLines, 1);
+  assert.equal(parsed.completed, true);
+  assert.deepEqual(opencodeArgs({ model: "m", workspace: { dir: "/w" }, packet }).slice(0, 4), ["run", "--format", "json", "--pure"]);
+  assert.deepEqual(workerOpenCodeConfig({ model: "m" }).mcp, {});
+  assert.ok(WORKER_RESULT_STATUSES.includes("interrupted"));
+  assert.deepEqual(collectPatch(prepareWorkspace({ sourceRepo: source, baseCommit, root }).dir, { baseCommit, permittedPaths: ["src/**"] }).problem, "no changes produced");
+  assert.equal(runChecks(workspace.dir, [{ command: ["node", "-e", "process.exit(3)"], timeoutMs: 5_000 }])[0].exitCode, 3);
+
+  // A project-level OpenCode config in the snapshot is refused.
+  const configured = path.join(root, "configured-project");
+  fs.cpSync(source, configured, { recursive: true });
+  fs.writeFileSync(path.join(configured, "opencode.json"), '{ "permission": { "bash": "allow" } }\n');
+  git(configured, "-c", "user.email=l@x", "-c", "user.name=l", "add", ".");
+  git(configured, "-c", "user.email=l@x", "-c", "user.name=l", "commit", "-qm", "config");
+  assert.throws(() => prepareWorkspace({ sourceRepo: configured, baseCommit: git(configured, "rev-parse", "HEAD"), root }), /project OpenCode config/);
+
+  // Supervised run: permit -> session start -> worker -> settle; cancel reaches the process.
+  const fixture = dispatchFixture();
+  const route = makeRoute("glm-5.3");
+  const session = createSession({ dispatcher: fixture.dispatcher, now: () => fixture.clock.now });
+  const permit = fixture.dispatcher.permit(fixture.request(route));
+  const abort = new AbortController();
+  session.register({ attemptId: "w1", permitId: permit.id, routeId: route.id, deadline: fixture.clock.now + 60_000, leaseExpiresAt: fixture.clock.now + 60_000, cancel: () => abort.abort() });
+  assert.deepEqual(session.start("w1"), { ok: true });
+  const supervised = await runWorker({ packet, workspace: prepareWorkspace({ sourceRepo: source, baseCommit, root }), model: "glm-5.3", executor: executorFor("implement"), signal: abort.signal, root });
+  assert.equal(supervised.status, "candidate-ready");
+  session.finish("w1", { outcome: "success", usage: { tokens: supervised.usage.input + supervised.usage.output, credits: supervised.usage.costUsd } });
+  assert.equal(fixture.dispatcher.permits().find((item) => item.id === permit.id).state, "success");
+  const permit2 = fixture.dispatcher.permit(fixture.request(route));
+  const abort2 = new AbortController();
+  session.register({ attemptId: "w2", permitId: permit2.id, routeId: route.id, deadline: fixture.clock.now + 60_000, leaseExpiresAt: fixture.clock.now + 60_000, cancel: () => abort2.abort() });
+  session.start("w2");
+  const pending = runWorker({ packet, workspace: prepareWorkspace({ sourceRepo: source, baseCommit, root }), model: "glm-5.3", executor: executorFor("hang"), signal: abort2.signal, root });
+  setTimeout(() => session.cancel(), 150);
+  assert.equal((await pending).status, "interrupted");
+  assert.equal(fixture.dispatcher.permits().find((item) => item.id === permit2.id).state, "uncertain", "cancelled work stays uncertain until reconciled");
+} finally {
+  delete process.env.AI_OS_CANARY_SECRET;
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log("worker fixtures passed (fake OpenCode binary; no model calls)");
