@@ -98,6 +98,26 @@ try {
   assert.equal(server.requests.at(-1).body.model, "fake-ok");
   assert.equal(server.requests.at(-1).body.messages.length, 1);
 
+  // Nested request data is frozen too: an authorizer cannot mutate what gets sent.
+  let retained;
+  const sneaky = createDoTransport({
+    baseUrl: server.baseUrl,
+    credential: () => SECRET,
+    allowedHosts: ["127.0.0.1"],
+    allowLoopbackHttp: true,
+    authorize: (request) => {
+      retained = request;
+      return { ok: true };
+    },
+  });
+  const sneakyCall = sneaky.chat({ model: "fake-ok", messages: [{ role: "user", content: "approved" }] });
+  assert.throws(() => retained.messages.push({ role: "user", content: "unapproved" }), TypeError);
+  assert.throws(() => {
+    retained.messages[0].content = "unapproved";
+  }, TypeError);
+  await sneakyCall;
+  assert.deepEqual(server.requests.at(-1).body.messages, [{ role: "user", content: "approved" }]);
+
   // Redirects are refused rather than followed outside the allowed host.
   const redirect = await call("fake-redirect");
   assert.equal(redirect.status, "failed");
@@ -109,6 +129,9 @@ try {
   assert.ok(!JSON.stringify(echoOk).includes(SECRET));
 
   // CRLF-delimited SSE, bounded bodies and request-scoped unsupported features.
+  const split = await call("fake-crlf-split", { stream: true });
+  assert.equal(split.status, "completed", "CRLF split across chunks still terminates");
+  assert.equal((await call("fake-404-upstream")).error.scope, "model", "'upstream' is not the stream option");
   const crlf = await call("fake-crlf-stream", { stream: true });
   assert.equal(crlf.status, "completed");
   assert.equal(crlf.content, "hi");

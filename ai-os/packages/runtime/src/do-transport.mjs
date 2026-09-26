@@ -60,7 +60,15 @@ function normalizeUsage(usage) {
   };
 }
 
-const REQUEST_FEATURES = /response_format|json_schema|tools?\b|tool_choice|stream|max_completion_tokens|parameter|field|argument/i;
+const REQUEST_FEATURES = /\b(?:response_format|json_schema|tools?|tool_choice|stream|stream_options|max_completion_tokens|parameters?|fields?|arguments?)\b/i;
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const item of Object.values(value)) deepFreeze(item);
+  }
+  return value;
+}
 
 function classifyHttp(status, body) {
   if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };
@@ -136,7 +144,8 @@ async function readSse(response, record, maxResponseBytes) {
       await reader.cancel();
       return fail(record, { class: "malformed", scope: "request", retryable: false }, "response exceeded the payload bound");
     }
-    buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, "\n");
+    // Normalize over the whole buffer so a CRLF split across chunks is still joined.
+    buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, "\n");
     let boundary;
     while ((boundary = buffer.indexOf("\n\n")) !== -1) {
       const event = buffer.slice(0, boundary);
@@ -213,7 +222,7 @@ export function createDoTransport({
 
   async function chat(inputRequest, { signal } = {}) {
     // Authorize and send one frozen snapshot, so later caller mutation cannot change it.
-    const request = Object.freeze(structuredClone(inputRequest));
+    const request = deepFreeze(structuredClone(inputRequest));
     const record = baseRecord(request);
     const decision = await authorize(request);
     if (!decision?.ok) {
