@@ -12,6 +12,7 @@ import {
   grantScope,
   heartbeat,
   markEntered,
+  migrateScopeKeys,
   MAX_INLINE_ARTIFACT_BYTES,
   reconcileAttempt,
   recordArtifact,
@@ -20,6 +21,7 @@ import {
   releaseAttempt,
   requireScope,
   reserve,
+  resolveInspection,
   restoreTask,
   SCHEMA_VERSION,
   scopeKey,
@@ -57,6 +59,15 @@ assert.notEqual(
   scopeKey({ projectId: "p", lab: { campaign: "a", arm: "b/c", trial: "d" } }),
 );
 assert.notEqual(scopeKey({ projectId: "p|-|-|-" }), scopeKey({ projectId: "p" }));
+assert.notEqual(scopeKey({ projectId: "p", lab: { campaign: "-", arm: "-", trial: "-" } }), scopeKey({ projectId: "p" }), "a dash lab is not 'no lab'");
+
+// Persisted keys in an old format are migrated from the stored structured scope.
+const legacyGrant = await run((tx) => tx.insert("grants", { table: "grants", subject: "legacy@m", scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", roles: ["coordinator"], revoked: false, at: now }));
+await assert.rejects(() => run((tx) => requireScope(tx, { subject: "legacy@m" }, { projectId: "legacy" }, "coordinator")), code(/forbidden/));
+assert.ok((await run((tx) => migrateScopeKeys(tx, { now }))).changed >= 1);
+assert.ok(legacyGrant);
+await run((tx) => requireScope(tx, { subject: "legacy@m" }, { projectId: "legacy" }, "coordinator"));
+assert.equal((await run((tx) => migrateScopeKeys(tx, { now }))).changed, 0, "migration is idempotent");
 assert.throws(() => scopeKey({ projectId: "p", lab: { campaign: "c" } }), code(/invalid-scope/));
 
 // Scope comes from grants, not from what the caller claims.
@@ -164,6 +175,15 @@ tick(5_000);
 const blocked = await run((tx) => claimTask(tx, workerA, { taskId: other.taskId, expectedRevision: otherClaim.revision, sessionId: "sa2", leaseMs: 1_000, idempotencyKey: "claim-o2", now }));
 assert.equal(blocked.blocked, "needs-reconciliation");
 assert.equal((await run((tx) => tx.get(otherClaim.attemptId))).state, "uncertain");
+
+// Reconciled-completed effects gate the task until the coordinator decides.
+assert.deepEqual(await run((tx) => reconcileAttempt(tx, coordinator, { attemptId: otherClaim.attemptId, observed: "completed", evidence: "provider log shows completion", idempotencyKey: "rec-o", now })), { state: "awaiting-inspection" });
+const inspecting = await run((tx) => getTask(tx, workerA, other.taskId));
+assert.equal(inspecting.assignment, null);
+await assert.rejects(() => run((tx) => claimTask(tx, workerA, { taskId: other.taskId, expectedRevision: inspecting.revision, sessionId: "sa2", leaseMs: 1_000, idempotencyKey: "claim-o3", now })), code(/forbidden|invalid-state/));
+await assert.rejects(() => run((tx) => resolveInspection(tx, workerA, { taskId: other.taskId, decision: "reopen", rationale: "x", now })), code(/forbidden/));
+await assert.rejects(() => run((tx) => resolveInspection(tx, coordinator, { taskId: other.taskId, decision: "retry-anyway", rationale: "x", now })), code(/invalid-request/));
+assert.deepEqual(await run((tx) => resolveInspection(tx, coordinator, { taskId: other.taskId, decision: "awaiting-review", rationale: "completed patch verified in worktree", now })), { state: "awaiting-review" });
 
 // Unentered attempts that lapse are abandoned (nothing ran) and need no reconciliation.
 const third = await run((tx) => createTask(tx, coordinator, { scope: scopeA, title: "nav", idempotencyKey: "create-3", now }));

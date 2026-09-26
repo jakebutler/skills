@@ -19,6 +19,7 @@ export const TASK_STATES = Object.freeze([
   "open",
   "claimed",
   "needs-reconciliation", // an entered attempt lapsed; its effects must be reconciled first
+  "awaiting-inspection", // reconciliation found completed effects; the coordinator decides next
   "awaiting-review",
   "done",
   "blocked",
@@ -52,13 +53,32 @@ const SECRET_PATTERN = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{8,
 
 // ---- scope ----
 
-// Components are percent-encoded, so separators inside ids cannot collide.
+// Versioned, structural encoding: JSON of a fixed-shape tuple, with null for "no
+// lab". No choice of ids can make two different scopes produce the same key.
+export const SCOPE_KEY_VERSION = 2;
 export function scopeKey({ projectId, lab = null, audience = "participant" }) {
   if (!projectId) throw new StateError("invalid-scope", "projectId is required");
   if (!AUDIENCES.includes(audience)) throw new StateError("invalid-scope", `unknown audience ${audience}`);
   if (lab && (!lab.campaign || !lab.arm || !lab.trial)) throw new StateError("invalid-scope", "lab scope needs campaign, arm and trial");
-  const parts = [projectId, ...(lab ? [lab.campaign, lab.arm, lab.trial] : ["-", "-", "-"]), audience];
-  return parts.map((part) => encodeURIComponent(String(part))).join("|");
+  return JSON.stringify([`v${SCOPE_KEY_VERSION}`, String(projectId), lab ? [String(lab.campaign), String(lab.arm), String(lab.trial)] : null, audience]);
+}
+
+const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine"];
+
+// Explicit migration for persisted keys whenever the encoding changes. Keys are
+// recomputed from each record's stored structured scope, never guessed.
+export async function migrateScopeKeys(db, { now }) {
+  let changed = 0;
+  for (const table of SCOPED_TABLES) {
+    for (const record of await db.query(table).collect()) {
+      const key = scopeKey(record.scope);
+      if (record.scopeKey !== key) {
+        await db.patch(record._id, { scopeKey: key });
+        changed += 1;
+      }
+    }
+  }
+  return { changed, version: SCOPE_KEY_VERSION, at: now };
 }
 
 export async function requireScope(db, principal, scope, role) {
@@ -339,11 +359,29 @@ export async function reconcileAttempt(db, principal, { attemptId, observed, evi
     await db.patch(attemptId, { state: observed === "completed" ? "reconciled-completed" : "reconciled-not-run", reconciliation: { observed, evidence, by: principal.subject, at: now } });
     const task = await db.get(attempt.taskId);
     const remaining = (await unreconciledAttempts(db, task._id)).length;
-    const state = remaining ? "needs-reconciliation" : "open";
-    await db.patch(task._id, { state, revision: task.revision + 1, nextAction: observed === "completed" ? "inspect reconciled effects before any retry" : task.nextAction, updatedAt: now });
+    // Completed effects must be inspected before anything can run again; the
+    // assignment is cleared so no worker can claim the task in the meantime.
+    const state = remaining ? "needs-reconciliation" : observed === "completed" || task.state === "awaiting-inspection" ? "awaiting-inspection" : "open";
+    await db.patch(task._id, {
+      state,
+      revision: task.revision + 1,
+      ...(state === "awaiting-inspection" ? { assignment: null, nextAction: "inspect reconciled effects and decide: reopen, awaiting-review or cancelled" } : {}),
+      updatedAt: now,
+    });
     await appendEvent(db, { taskId: task._id, scope: task.scope, kind: "reconciled", data: { attemptId, observed }, now });
     return { state };
   });
+}
+
+export async function resolveInspection(db, principal, { taskId, decision, rationale, now }) {
+  const task = await loadScoped(db, principal, "tasks", taskId, "coordinator");
+  if (task.state !== "awaiting-inspection") throw new StateError("invalid-state", `task is ${task.state}`);
+  const next = { reopen: "open", "awaiting-review": "awaiting-review", cancelled: "cancelled" }[decision];
+  if (!next) throw new StateError("invalid-request", "decision must be reopen, awaiting-review or cancelled");
+  if (!rationale) throw new StateError("invalid-request", "inspection decisions need a rationale");
+  await db.patch(taskId, { state: next, revision: task.revision + 1, nextAction: null, updatedAt: now });
+  await appendEvent(db, { taskId, scope: task.scope, kind: "inspection-resolved", data: { decision, rationale }, now });
+  return { state: next };
 }
 
 // ---- artifacts, decisions, reviews, reservations ----

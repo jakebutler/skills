@@ -41,6 +41,10 @@ export const reconcileAttempt = mutation({
   args: { attemptId: v.string(), observed: v.string(), evidence: v.string(), idempotencyKey: v.string() },
   handler: guarded((ctx, args, principal, now) => core.reconcileAttempt(ctx.db, principal, { ...args, now })),
 });
+export const resolveInspection = mutation({
+  args: { taskId: v.string(), decision: v.string(), rationale: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.resolveInspection(ctx.db, principal, { ...args, now })),
+});
 export const claimTask = mutation({
   args: { taskId: v.string(), expectedRevision: v.number(), sessionId: v.string(), role: v.optional(v.string()), leaseMs: v.number(), identities: v.optional(v.any()), idempotencyKey: v.string() },
   handler: guarded((ctx, args, principal, now) => core.claimTask(ctx.db, principal, { ...args, now })),
@@ -100,4 +104,8 @@ export const grantScope = internalMutation({
 export const expireLeases = internalMutation({
   args: { taskIds: v.array(v.string()) },
   handler: guarded((ctx, args, _principal, now) => core.expireLeases(ctx.db, { ...args, now })),
+});
+export const migrateScopeKeys = internalMutation({
+  args: {},
+  handler: guarded((ctx, _args, _principal, now) => core.migrateScopeKeys(ctx.db, { now })),
 });
