@@ -133,6 +133,9 @@ try {
   assert.equal(split.status, "completed", "CRLF split across chunks still terminates");
   assert.equal((await call("fake-404-upstream")).error.scope, "model", "'upstream' is not the stream option");
   assert.equal((await call("fake-no-streaming")).error.scope, "request", "unsupported streaming is a request option");
+  assert.equal((await call("fake-404-streaming-id")).error.scope, "model", "feature words inside a model id do not hide a missing model");
+  assert.equal((await call("fake-400-unknown-model")).error.scope, "model");
+  assert.equal((await call("fake-unsupported-format")).error.scope, "request");
   const crlf = await call("fake-crlf-stream", { stream: true });
   assert.equal(crlf.status, "completed");
   assert.equal(crlf.content, "hi");

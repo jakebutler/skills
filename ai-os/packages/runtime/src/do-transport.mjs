@@ -60,8 +60,21 @@ function normalizeUsage(usage) {
   };
 }
 
-const REQUEST_FEATURES =
+const FEATURE_TERMS =
   /\b(?:response_format|json_schema|json mode|structured[_ ]outputs?|tools?|tool_calls?|tool[_ ]calling|tool_choice|function[_ ]calling|stream(?:ing)?|stream_options|max_completion_tokens|reasoning(?:_effort)?|parameters?|fields?|arguments?)\b/i;
+const UNSUPPORTED = /\b(?:unsupported|not supported|does not support|doesn't support|invalid|unrecognized|unknown (?:parameter|field|argument))\b/i;
+const MISSING_MODEL = /\bmodel\b[^.]*\b(?:not found|does not exist|unknown|unavailable|not available)\b|\b(?:unknown|invalid) model\b/i;
+
+function classifyHttp(status, body) {
+  if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };
+  if (status === 402 || status === 429) return { class: "quota", scope: "account", retryable: status === 429 };
+  if (status >= 500) return { class: "transport", scope: "endpoint", retryable: true };
+  // Explicit missing-model signals win: model ids may themselves contain feature words.
+  if (status === 404 || MISSING_MODEL.test(body)) return { class: "capability", scope: "model", retryable: false };
+  // A feature term only matters inside an unsupported/invalid-option diagnostic.
+  if (UNSUPPORTED.test(body) && FEATURE_TERMS.test(body)) return { class: "capability", scope: "request", retryable: false };
+  return { class: "capability", scope: "request", retryable: false };
+}
 
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -69,16 +82,6 @@ function deepFreeze(value) {
     for (const item of Object.values(value)) deepFreeze(item);
   }
   return value;
-}
-
-function classifyHttp(status, body) {
-  if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };
-  if (status === 402 || status === 429) return { class: "quota", scope: "account", retryable: status === 429 };
-  if (status >= 500) return { class: "transport", scope: "endpoint", retryable: true };
-  // An unsupported option is a request problem; only a missing/unknown model is model-scoped.
-  if (REQUEST_FEATURES.test(body)) return { class: "capability", scope: "request", retryable: false };
-  if (status === 404 || /model/i.test(body)) return { class: "capability", scope: "model", retryable: false };
-  return { class: "capability", scope: "request", retryable: false };
 }
 
 // Read a body incrementally and stop at the bound instead of buffering everything.
