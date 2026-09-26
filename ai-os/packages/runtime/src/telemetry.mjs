@@ -273,7 +273,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
   const explicitKey = snapshotProvenance && typeof value.dedupKeyExplicit === "boolean"
     ? value.dedupKeyExplicit
     : Boolean(value.dedupKey) || value.dedupKeyExplicit === true;
-  Object.defineProperty(normalized, "dedupKeyExplicit", { value: explicitKey, enumerable: false, writable: true, configurable: true });
+  normalized.dedupKeyExplicit = explicitKey;
   const integrity = normalizedIntegrity(value.integrity);
   if (integrity) normalized.integrity = integrity;
   return normalized;
@@ -303,7 +303,7 @@ function mergeEvent(left, right) {
   merged.reportedSources = [...new Map([...left.reportedSources, ...right.reportedSources].map((item) => [`${item.kind}:${item.name}:${item.version}`, item])).values()];
   const allConflicts = [...new Set([...(left.integrity?.conflicts ?? []), ...(right.integrity?.conflicts ?? []), ...conflicts])];
   if (allConflicts.length) merged.integrity = { conflicts: allConflicts };
-  Object.defineProperty(merged, "dedupKeyExplicit", { value: Boolean(left.dedupKeyExplicit || right.dedupKeyExplicit), enumerable: false, writable: true, configurable: true });
+  merged.dedupKeyExplicit = Boolean(left.dedupKeyExplicit || right.dedupKeyExplicit);
   return merged;
 }
 
