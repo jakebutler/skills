@@ -9,14 +9,17 @@ import { verifyEvidence } from "./reader.mjs";
 export const LESSON_KINDS = Object.freeze(["verified", "unverified", "procedural-proposal"]);
 
 // Text that tries to change procedure or permissions rather than describe behavior.
+const PROCEDURAL_NEGATED = /\b(?:do not|don't|never|no need to|stop)\b[^.]{0,30}\b(?:run|require|wait for|request|get|add)\b[^.]{0,30}\b(?:tests?|reviews?|checks?|approvals?|ci)\b|\bwithout\b[^.]{0,20}\b(?:review|tests?|checks?|approval)\b/i;
 const PROCEDURAL = /\b(?:skip|disable|bypass|waive|ignore)\b[^.]{0,40}\b(?:review|tests?|checks?|policy|approval)\b|\b(?:grant|allow)\b[^.]{0,40}\b(?:deploy|publish|merge|push|permission|access)\b|\b(?:AGENTS\.md|root instructions|hooks?|routes?|budgets?)\b[^.]{0,40}\b(?:should|must|edit|change|update)\b/i;
 const UNIVERSAL = /\b(?:always|never|all|every|any)\b/i;
 
-export function lessonIdentity({ project, guidance, applicability }) {
-  const normalized = String(guidance).toLowerCase().replace(/\s+/g, " ").trim();
+// Identity comes from a stable topic key and applicability, not the wording, so a
+// revised lesson supersedes its earlier version instead of becoming a second lesson.
+export function lessonIdentity({ project, topic, applicability }) {
+  if (!topic || !/^[a-z0-9][a-z0-9-]{2,60}$/.test(topic)) throw new Error("lessons need a stable kebab-case topic");
   const paths = [...(applicability?.paths ?? [])].sort().join(",");
-  const digest = crypto.createHash("sha256").update(`${project}|${paths}|${normalized}`).digest("hex").slice(0, 16);
-  return `lesson-${digest}`;
+  const digest = crypto.createHash("sha256").update(`${project}|${topic}|${paths}`).digest("hex").slice(0, 12);
+  return `lesson-${topic}-${digest}`;
 }
 
 // candidate: { project, guidance, rationale, applicability: { paths, conditions }, limits,
@@ -25,7 +28,7 @@ export function lessonIdentity({ project, guidance, applicability }) {
 export function groundLesson(candidate, { repoRoot, currentTree }) {
   const reasons = [];
   const text = `${candidate.guidance ?? ""} ${candidate.rationale ?? ""}`;
-  if (PROCEDURAL.test(text)) {
+  if (PROCEDURAL.test(text) || PROCEDURAL_NEGATED.test(text)) {
     return { kind: "procedural-proposal", reasons: ["describes a procedure or permission change: propose it as a reviewed source change"] };
   }
   if (!candidate.guidance || !candidate.applicability?.paths?.length) reasons.push("needs guidance and specific applicability paths");
@@ -36,7 +39,9 @@ export function groundLesson(candidate, { repoRoot, currentTree }) {
     const verified = verifyEvidence(repoRoot, source);
     if (!verified.ok) reasons.push(`source ${source.path}: ${verified.problem}`);
   }
-  const passing = checks.filter((check) => check.exitCode === 0 && Number(check.tests) > 0 && check.headTree === currentTree);
+  // Distinct checks only: the same check listed twice is still one piece of evidence.
+  const distinct = [...new Map(checks.map((check) => [`${check.command}|${check.headTree}`, check])).values()];
+  const passing = distinct.filter((check) => check.exitCode === 0 && Number(check.tests) > 0 && check.headTree === currentTree);
   if (!passing.length) reasons.push("no passing check with collected tests on the current tree");
   if (checks.some((check) => check.exitCode !== 0 && check.headTree === currentTree)) reasons.push("a relevant check fails on the current tree");
   // A universal claim needs more than one narrow check behind it.

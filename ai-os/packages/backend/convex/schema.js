@@ -121,6 +121,7 @@ export default defineSchema({
     applicability: v.any(),
     evidenceAt: v.number(),
     contentHash: v.string(),
+    evidenceHash: v.optional(v.string()),
     capturedBy: v.string(),
     capturedAt: v.number(),
     version: v.number(),
@@ -146,6 +147,13 @@ export default defineSchema({
     approvedAt: v.optional(v.number()),
     at: v.number(),
   }).index("by_state", ["state"]),
+  promotionTargets: defineTable({
+    table: v.literal("promotionTargets"),
+    promotionId: v.string(),
+    destinationKey: v.string(),
+    state: v.string(),
+    at: v.number(),
+  }).index("by_destination_state", ["destinationKey", "state"]),
   idempotency: defineTable({
     table: v.literal("idempotency"),
     subject: v.string(),

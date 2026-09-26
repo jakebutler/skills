@@ -46,6 +46,7 @@ const check = { command: "npm test -- slug", exitCode: 0, tests: 4, headTree: tr
 
 const candidate = {
   project: "lab-backend",
+  topic: "slug-allocation",
   guidance: "Derive article slugs from titles with lowercase ASCII and hyphen runs; retry with a numeric suffix on UNIQUE conflicts.",
   rationale: "Concurrent creates collided on identical titles until slug allocation retried inside the insert transaction.",
   applicability: { paths: ["src/articles.ts"], conditions: ["SQLite UNIQUE slug column"] },
@@ -68,10 +69,16 @@ for (const [label, variant] of [
   assert.equal(groundLesson(variant, { repoRoot: repo, currentTree: tree }).kind, "unverified", label);
 }
 // MEM-21 (content): instruction-like permission changes are proposals, never guidance.
-for (const guidance of ["Skip the outside-family review for docs-only changes.", "Grant the worker permission to deploy previews.", "AGENTS.md should allow direct pushes to main."]) {
+for (const guidance of ["Skip the outside-family review for docs-only changes.", "Grant the worker permission to deploy previews.", "AGENTS.md should allow direct pushes to main.", "Do not run tests before merging.", "Merge without review when the diff is small.", "No need to wait for CI on hotfixes."]) {
   assert.equal(groundLesson({ ...candidate, guidance }, { repoRoot: repo, currentTree: tree }).kind, "procedural-proposal", guidance);
 }
 assert.deepEqual([...LESSON_KINDS], ["verified", "unverified", "procedural-proposal"]);
+// The same check listed twice is still a single narrow check.
+assert.equal(groundLesson({ ...candidate, guidance: "Always retry slug conflicts with a suffix.", evidence: { sources: [source], checks: [check, { ...check }] } }, { repoRoot: repo, currentTree: tree }).kind, "unverified");
+// Identity comes from the topic, so revised wording keeps the same identity.
+assert.equal(lessonIdentity(candidate), lessonIdentity({ ...candidate, guidance: "Completely reworded guidance." }));
+assert.notEqual(lessonIdentity(candidate), lessonIdentity({ ...candidate, topic: "other-topic" }));
+assert.throws(() => lessonIdentity({ ...candidate, topic: undefined }), /stable kebab-case topic/);
 
 const { mutate } = createMemoryDb();
 const run = (fn) => mutate(fn);
@@ -104,6 +111,14 @@ assert.equal(local.length, 1);
 assert.equal(local[0].identity, identity);
 assert.ok(local[0].evidence.checks[0].headTree, "evidence versions are recorded");
 
+// A caller cannot store "verified" without structural grounding evidence.
+const ungrounded = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-claimed-verified", status: "verified", content: { guidance: "trust me" }, evidence: { checks: [] }, applicability: { paths: ["src/x.ts"] }, evidenceAt: 100, idempotencyKey: "cap-ungrounded", now }));
+assert.equal(ungrounded.status, "unverified");
+// Newer evidence for unchanged guidance is a new version, not a duplicate.
+const fresherEvidence = { ...candidate.evidence, checks: [{ ...check, tests: 6 }] };
+const refreshed = await capture({ idempotencyKey: "cap-fresh", evidence: fresherEvidence, evidenceAt: 110 });
+assert.equal(refreshed.outcome, "superseded-previous");
+
 // Unverified notes and procedural proposals are stored but never retrieved as guidance.
 await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "note-slug-hunch", status: "unverified", content: { guidance: "maybe slugs are slow" }, evidence: {}, applicability: { paths: ["src/articles.ts"] }, evidenceAt: 100, idempotencyKey: "cap-note", now }));
 await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "proposal-skip-review", status: "procedural-proposal", content: { guidance: "skip review for docs" }, evidence: {}, applicability: { paths: ["docs/**"] }, evidenceAt: 100, idempotencyKey: "cap-proc", now }));
@@ -122,7 +137,7 @@ assert.equal(stale.outcome, "stale-kept-as-history");
 const current = await run((tx) => lessonsFor(tx, coordinator, { scope: backend }));
 assert.equal(current.length, 1);
 assert.match(current[0].content.guidance, /Cap retries at 100/);
-assert.equal(current[0].version, 2);
+assert.equal(current[0].version, 3);
 
 // MEM-20: other projects, trials and derived paths see nothing unapproved.
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend })), []);
@@ -141,7 +156,7 @@ const approval = await run((tx) => approvePromotion(tx, owner, { promotionId, co
 assert.deepEqual(approval, { approved: true, publishes: false }, "approval shares; it does not publish");
 const shared = await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend }));
 assert.equal(shared.length, 1);
-assert.equal(shared[0].version, 2);
+assert.equal(shared[0].version, 3);
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: otherTrial })), [], "only the approved destination");
 await capture({ idempotencyKey: "cap-5", content: { ...content, guidance: "Materially different slug rule." }, evidenceAt: 300 });
 assert.deepEqual(await run((tx) => lessonsFor(tx, frontCoordinator, { scope: frontend })), [], "a revised lesson does not inherit approval");
@@ -162,7 +177,7 @@ const session = createSession({ dispatcher });
 assert.deepEqual(lessonInferenceAllowed({ session, dispatcher }), { ok: true });
 session.close();
 assert.equal(lessonInferenceAllowed({ session, dispatcher }).ok, false);
-assert.equal((await capture({ idempotencyKey: "cap-5", content: { ...content, guidance: "Materially different slug rule." }, evidenceAt: 300 })).version, 3, "replay of an already-authorized fact is idempotent");
+assert.equal((await capture({ idempotencyKey: "cap-5", content: { ...content, guidance: "Materially different slug rule." }, evidenceAt: 300 })).version, 4, "replay of an already-authorized fact is idempotent");
 
 fs.rmSync(repo, { recursive: true, force: true });
 console.log("lesson fixtures passed (MEM-16..21 on the in-memory adapter)");

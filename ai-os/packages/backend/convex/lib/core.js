@@ -504,6 +504,18 @@ function stableJson(value) {
   );
 }
 
+// Structural grounding at the persistence boundary: a "verified" lesson must carry a
+// quoted, hashed source and a passing check with collected tests on a named tree.
+// Anything less is stored as unverified, whatever the caller claims.
+function structurallyGrounded(evidence) {
+  const sources = Array.isArray(evidence?.sources) ? evidence.sources : [];
+  const checks = Array.isArray(evidence?.checks) ? evidence.checks : [];
+  const sourceOk = sources.some((source) => typeof source?.path === "string" && /^[0-9a-f]{64}$/.test(source?.fileHash ?? "") && typeof source?.quote === "string" && source.quote.trim());
+  const checkOk = checks.some((check) => check?.exitCode === 0 && Number(check?.tests) > 0 && /^[0-9a-f]{40}$/.test(check?.headTree ?? ""));
+  const failing = checks.some((check) => check?.exitCode !== 0);
+  return sourceOk && checkOk && !failing;
+}
+
 async function currentLesson(db, scopeKeyValue, identity) {
   const versions = await db
     .query("lessons")
@@ -520,30 +532,40 @@ export async function captureLesson(db, principal, { scope, identity, status, co
   if (!Number.isFinite(evidenceAt)) throw new StateError("invalid-request", "lessons need an evidence timestamp");
   const { key } = await requireScope(db, principal, scope, "coordinator");
   return idempotent(db, { key: idempotencyKey, operation: "captureLesson", subject: principal.subject, request: { scope, identity, status, content, evidence, applicability, evidenceAt }, now }, async () => {
+    if (status === "verified" && !structurallyGrounded(evidence)) status = "unverified";
     const contentHash = stableHash({ content, applicability });
+    const evidenceHash = stableHash(evidence ?? null);
     const existing = await currentLesson(db, key, identity);
-    if (existing && existing.contentHash === contentHash && existing.status === status) {
-      return { lessonId: existing._id, version: existing.version, outcome: "duplicate" };
+    // A true duplicate has the same content, status and evidence; newer evidence for
+    // unchanged guidance is a new version, not a duplicate.
+    if (existing && existing.contentHash === contentHash && existing.status === status && existing.evidenceHash === evidenceHash) {
+      return { lessonId: existing._id, version: existing.version, status, outcome: "duplicate" };
     }
-    const record = { table: "lessons", scope, scopeKey: key, identity, status, content, evidence, applicability, evidenceAt, contentHash, capturedBy: principal.subject, capturedAt: now };
+    const record = { table: "lessons", scope, scopeKey: key, identity, status, content, evidence, applicability, evidenceAt, contentHash, evidenceHash, capturedBy: principal.subject, capturedAt: now };
     if (existing && evidenceAt < existing.evidenceAt) {
       // An older write arriving late never replaces newer evidence; keep it as history.
       const lessonId = await db.insert("lessons", { ...record, version: 0, current: false, supersededBy: existing._id, historyReason: "stale-write" });
-      return { lessonId, version: existing.version, outcome: "stale-kept-as-history" };
+      return { lessonId, version: existing.version, status, outcome: "stale-kept-as-history" };
     }
     const version = (existing?.version ?? 0) + 1;
     const lessonId = await db.insert("lessons", { ...record, version, current: true });
     if (existing) await db.patch(existing._id, { current: false, supersededBy: lessonId });
-    return { lessonId, version, outcome: existing ? "superseded-previous" : "created" };
+    return { lessonId, version, status, outcome: existing ? "superseded-previous" : "created" };
   });
 }
 
+// Destination-indexed: reads grow with this scope's approvals, not the whole service.
 async function approvedPromotionsFor(db, destinationKey) {
-  const promotions = await db
-    .query("promotions")
-    .withIndex("by_state", (q) => q.eq("state", "approved"))
+  const targets = await db
+    .query("promotionTargets")
+    .withIndex("by_destination_state", (q) => q.eq("destinationKey", destinationKey).eq("state", "approved"))
     .collect();
-  return promotions.filter((promotion) => promotion.destinationKeys.includes(destinationKey));
+  const promotions = [];
+  for (const target of targets) {
+    const promotion = await db.get(target.promotionId);
+    if (promotion?.state === "approved") promotions.push(promotion);
+  }
+  return promotions;
 }
 
 // Retrieval: current verified lessons of the caller's own scope plus lessons whose
@@ -582,6 +604,9 @@ export async function approvePromotion(db, principal, { promotionId, contentHash
   const lesson = await db.get(promotion.lessonId);
   if (!lesson?.current || lesson.contentHash !== contentHash) throw new StateError("mismatch", "the lesson changed since it was proposed");
   await db.patch(promotionId, { state: "approved", approvedBy: principal.subject, approvedAt: now });
+  for (const destinationKey of promotion.destinationKeys) {
+    await db.insert("promotionTargets", { table: "promotionTargets", promotionId, destinationKey, state: "approved", at: now });
+  }
   return { approved: true, publishes: false };
 }
 
