@@ -177,6 +177,16 @@ assert.ok(DRAIN_FORBIDDEN_STEPS.every((step) => !DRAIN_ALLOWED_STEPS.includes(st
   assert.deepEqual(session.reap(), { reaped: ["S"], state: "paused" });
   assert.equal(seenState, "paused", "the drain settled before the callback ran");
 }
+{
+  const fixture = dispatchFixture();
+  const session = createSession({ dispatcher: fixture.dispatcher, supervisor: { kind: "detached-fixture", survivesParent: true }, now: () => fixture.clock.now });
+  const p = fixture.dispatcher.permit(fixture.request(glm));
+  session.register({ attemptId: "C", permitId: p.id, routeId: glm.id, deadline: fixture.clock.now + 1_000, leaseExpiresAt: fixture.clock.now + 1_000, cancel: () => session.cancel() });
+  session.start("C");
+  session.close();
+  fixture.clock.now += 2_000;
+  assert.equal(session.reap().state, "cancelled", "the returned state reflects callbacks");
+}
 
 // Registration is validated: unique ids, real reserved permits, route from the permit.
 {

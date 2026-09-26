@@ -191,9 +191,9 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
     // Record every timeout and settle the drain before any callback runs.
     for (const attempt of expired) markUncertain(attempt, "timed-out");
     settleDrain();
-    const result = { reaped: expired.map((attempt) => attempt.attemptId), state };
     requestCancel(expired);
-    return result;
+    // Report the state after callbacks (a callback may cancel the session).
+    return { reaped: expired.map((attempt) => attempt.attemptId), state };
   }
 
   // Cancel requests termination; it never finishes the assignment.
