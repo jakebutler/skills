@@ -56,6 +56,8 @@ const server = await startFakeDoServer({
     "rv-p1-incomplete": (body) => reply("kimi-k3", { ...clean(body), verdict: "findings", findings: [p1], coverage: { filesReviewed: [] } }),
     "rv-nocoverage": (body) => reply("kimi-k3", { candidateId: candidateOf(body), verdict: "no-findings", findings: [], coverage: {}, needsExpansion: [] }),
     "rv-claude": (body) => reply("claude-haiku-5", clean(body)),
+    "rv-wrong-p1": (body) => reply("kimi-k3", { candidateId: "cand-other", verdict: "findings", findings: [p1], coverage: {}, needsExpansion: [] }),
+    "rv-p1-samekey": (body) => reply("kimi-k3", { ...clean(body), verdict: "findings", findings: [{ ...p1, failure: "a completely different failure mode" }] }),
     "rv-echo-expansion": (body) => {
       const content = body.messages[1].content;
       return content.includes("Expanded sources")
@@ -98,7 +100,7 @@ try {
 
   const kimi = observeIdentity({ host: "do-transport", provider: "digitalocean", observedModel: "kimi-k3", evidenceSource: "provider-response" });
   const route = (model, identity = kimi) => ({ host: "do-transport", provider: "digitalocean", purpose: "participant", model, identity });
-  const review = (model, extra = {}) => runReview({ policy, provenance, route: route(model, extra.identity), transport, packet, repoRoot: repo, ...extra });
+  const review = (model, extra = {}) => runReview({ policy, provenance, route: route(model, extra.identity), transport, candidate, packet, repoRoot: repo, ...extra });
   const chatCount = () => server.requests.filter((request) => request.path === "/v1/chat/completions").length;
 
   // Clean review of the exact candidate, with a sealed receipt.
@@ -112,14 +114,31 @@ try {
   assert.deepEqual(readiness({ provenance, candidate, checks, reviews: [passed], scores: { model: 4, human: 4 } }).ready, true);
 
   // The packet must carry exactly the frozen patch.
-  const tampered = await runReview({ policy, provenance, route: route("rv-clean"), transport, packet: { ...packet, patch: "" }, repoRoot: repo });
-  assert.equal(tampered.status, "failed");
-  assert.match(tampered.problems[0], /frozen candidate identity/);
+  for (const mutation of [{ patch: "" }, { changedFiles: [] }, { headCommit: base }, { acceptance: [] }, { patchHash: "0".repeat(64) }]) {
+    const tampered = await runReview({ policy, provenance, route: route("rv-clean"), transport, candidate, packet: { ...packet, ...mutation }, repoRoot: repo });
+    assert.equal(tampered.status, "failed", JSON.stringify(Object.keys(mutation)));
+    assert.match(tampered.problems[0], /frozen candidate identity/);
+  }
+  assert.equal((await runReview({ policy, provenance, route: route("rv-clean"), transport, packet, repoRoot: repo })).status, "failed", "a candidate is required");
 
   // A substituted out-of-profile model cannot review, even if its family is outside.
   const substituted = await review("rv-claude");
   assert.equal(substituted.status, "ineligible");
   assert.match(substituted.problems.join(), /anthropic is excluded/);
+
+  // Wrong-candidate output is discarded before any findings are retained.
+  const wrongP1 = await review("rv-wrong-p1");
+  assert.equal(wrongP1.findings.length, 0);
+  assert.equal(readiness({ provenance, candidate, checks, reviews: [passed, wrongP1] }).ready, true);
+
+  // Strict profile: a reviewer with verified weights passes after answering as itself.
+  const weights = { verified: true, evidence: "fixture: publisher weight release" };
+  const strictPolicy = { ...policy, profile: "do-open-only" };
+  const kimiWeights = observeIdentity({ host: "do-transport", provider: "digitalocean", observedModel: "kimi-k3", evidenceSource: "provider-response", openWeights: weights });
+  const strictReview = await runReview({ policy: strictPolicy, provenance, route: route("rv-clean", kimiWeights), transport, candidate, packet, repoRoot: repo });
+  assert.equal(strictReview.status, "no-findings");
+  const strictSubstitute = await runReview({ policy: strictPolicy, provenance, route: route("rv-p1-dup", kimiWeights), transport, candidate, packet, repoRoot: repo });
+  assert.equal(strictSubstitute.status, "ineligible", "weights for kimi-k3 do not transfer to another served model");
 
   // Hollow no-findings output without coverage of the changed files is incomplete.
   assert.equal((await review("rv-nocoverage")).status, "incomplete");
@@ -170,7 +189,7 @@ try {
   assert.equal(blocked.ready, false);
   assert.match(blocked.blockers.join(), /unresolved P1: contract violation/);
   assert.equal(blocked.scoresConsidered, false, "high scores cannot override a failed review gate");
-  assert.equal(readiness({ provenance, candidate, checks, reviews: [expanded], resolvedFindings: ["src/contract.ts:1:contract violation"] }).ready, true);
+  assert.equal(readiness({ provenance, candidate, checks, reviews: [expanded], resolvedFindings: [findingId(expanded.findings[0])] }).ready, true);
   const endless = await review("rv-expand-forever");
   assert.equal(endless.status, "incomplete", "expansion is bounded; unmet requests are not a pass");
 
@@ -183,6 +202,9 @@ try {
   assert.equal(merged[0].reportedBy.length, 2);
   const nearby = await review("rv-p1-nearby");
   assert.equal(dedupeFindings([first, nearby]).length, 2, "distinct nearby defects are not merged");
+  const sameKey = await review("rv-p1-samekey");
+  assert.equal(dedupeFindings([first, sameKey]).length, 2, "different failures at one location stay distinct");
+  assert.equal(readiness({ provenance, candidate, checks, reviews: [first, sameKey], resolvedFindings: [findingId(p1)] }).ready, false);
   const partlyResolved = readiness({ provenance, candidate, checks, reviews: [first, nearby], resolvedFindings: [findingId(p1)] });
   assert.equal(partlyResolved.ready, false, "resolving one defect does not hide the other");
 

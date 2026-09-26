@@ -131,6 +131,8 @@ function parseReview(content, packet) {
   } catch {
     return { ok: false, problem: "malformed review output" };
   }
+  // Output for another candidate is discarded entirely, findings included.
+  if (parsed?.candidateId !== packet.candidateId) return { ok: false, problem: "review answered a different candidate" };
   if (!parsed || !["no-findings", "findings"].includes(parsed.verdict) || !Array.isArray(parsed.findings)) {
     return { ok: false, problem: "review output lacks a verdict and findings list" };
   }
@@ -162,7 +164,7 @@ export function verifyReceipt(result) {
 }
 
 // route = { host, provider, purpose, model, identity (expected, from catalog) }
-export async function runReview({ policy, provenance, route, transport, packet, repoRoot, signal, maxExpansionRounds = 1 }) {
+export async function runReview({ policy, provenance, route, transport, candidate, packet, repoRoot, signal, maxExpansionRounds = 1 }) {
   const base = {
     candidateId: packet.candidateId,
     headTree: packet.headTree ?? null,
@@ -175,10 +177,18 @@ export async function runReview({ policy, provenance, route, transport, packet, 
     expansions: [],
   };
   const finish = (fields) => sealReceipt({ ...base, ...fields });
-  // The packet must carry exactly the frozen patch it claims to.
-  if (typeof packet.patch !== "string" || sha256(packet.patch) !== packet.patchHash || !packet.headCommit || !packet.headTree) {
-    return finish({ status: "failed", problems: ["packet patch does not match its frozen candidate identity"] });
-  }
+  // Every packet field that shapes the review must equal the frozen candidate.
+  const bound =
+    candidate &&
+    packet.candidateId === candidate.id &&
+    packet.patch === candidate.patch &&
+    packet.patchHash === candidate.patchHash &&
+    sha256(packet.patch ?? "") === candidate.patchHash &&
+    packet.headCommit === candidate.headCommit &&
+    packet.headTree === candidate.headTree &&
+    JSON.stringify(packet.changedFiles) === JSON.stringify(candidate.changedFiles) &&
+    JSON.stringify(packet.acceptance) === JSON.stringify(candidate.acceptance);
+  if (!bound) return finish({ status: "failed", problems: ["packet does not match its frozen candidate identity"] });
   const eligibility = reviewEligibility(provenance, route.identity, { purpose: route.purpose });
   const routeCheck = checkDelegatedRoute(policy, { role: "review", route });
   if (!eligibility.eligible || !routeCheck.ok) {
@@ -196,12 +206,15 @@ export async function runReview({ policy, provenance, route, transport, packet, 
       },
       { signal },
     );
+    // Weight evidence belongs to a model: carry it only if the expected model answered.
+    const sameModel = response.observedModel && response.observedModel === route.identity.observedModel;
     const observed = observeIdentity({
       host: route.host,
       provider: route.provider,
       observedModel: response.observedModel,
       evidenceSource: response.observedModel ? "provider-response" : null,
       lineage: route.lineage,
+      openWeights: sameModel ? route.identity.openWeights : null,
     });
     const common = { reviewer: { observedModel: observed.observedModel, families: observed.families, verified: observed.verified }, expansions: expansions.map((entry) => entry.path), usage: response.usage ?? null };
     if (response.status === "denied") return finish({ ...common, status: "ineligible", problems: [response.error.message] });
@@ -225,9 +238,6 @@ export async function runReview({ policy, provenance, route, transport, packet, 
       return finish({ ...common, status: "incomplete", problems: [parsed.problem], findings: parsed.partial?.findings ?? [] });
     }
     const review = parsed.parsed;
-    if (review.candidateId !== packet.candidateId) {
-      return finish({ ...common, status: "incomplete", problems: ["review answered a different candidate"] });
-    }
     const requested = (review.needsExpansion ?? []).map((item) => item?.path).filter(Boolean);
     const fresh = requested.filter((file) => !expansions.some((entry) => entry.path === file));
     if (fresh.length && round < maxExpansionRounds) {
@@ -250,7 +260,8 @@ export async function runReview({ policy, provenance, route, transport, packet, 
 
 // Exact identity: distinct defects are never merged, so resolving one cannot hide another.
 export function findingId(finding) {
-  return `${finding.path}:${finding.line}:${String(finding.title).trim().toLowerCase()}`;
+  const failure = crypto.createHash("sha256").update(String(finding.failure ?? "").trim().toLowerCase()).digest("hex").slice(0, 12);
+  return `${finding.path}:${finding.line}:${String(finding.title).trim().toLowerCase()}:${failure}`;
 }
 
 // Collapse the same failure reported by several reviewers.
