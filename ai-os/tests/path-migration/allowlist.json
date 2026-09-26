@@ -7,6 +7,11 @@
       "wholeFile": true
     },
     {
+      "file": ".github/workflows/ai-os.yml",
+      "line": "- \"ai-os-template/**\"",
+      "reason": "CI must trigger on legacy-directory changes so the moved-notice guard runs (pull_request and push filters)."
+    },
+    {
       "file": "ai-os/DESIGN-MEMO.md",
       "line": "| D12 | Template commits on branch `ai-os-template/v0.1`, merged via PR |",
       "reason": "Historical decision record naming an existing Git branch."

@@ -10,14 +10,16 @@ const allowlist = JSON.parse(
   fs.readFileSync(path.join(import.meta.dirname, "allowlist.json"), "utf8"),
 );
 
+function entryMatches(entry, file, text) {
+  if (entry.file !== file) return false;
+  if (entry.wholeFile) return true;
+  if (entry.line !== undefined) return entry.line === text;
+  if (entry.linePrefix !== undefined) return text.startsWith(entry.linePrefix);
+  return false;
+}
+
 function isAllowed(file, text) {
-  return allowlist.entries.some((entry) => {
-    if (entry.file !== file) return false;
-    if (entry.wholeFile) return true;
-    if (entry.line !== undefined) return entry.line === text;
-    if (entry.linePrefix !== undefined) return text.startsWith(entry.linePrefix);
-    return false;
-  });
+  return allowlist.entries.some((entry) => entryMatches(entry, file, text));
 }
 
 function trackedOccurrences() {
@@ -54,7 +56,7 @@ for (const entry of allowlist.entries) {
   assert.ok(entry.reason?.length > 0, `${entry.file} entry lacks a reason`);
   if (entry.wholeFile) continue;
   assert.ok(
-    occurrences.some(({ file, text }) => file === entry.file && isAllowed(file, text)),
+    occurrences.some(({ file, text }) => entryMatches(entry, file, text)),
     `stale allowlist entry: ${entry.file} ${entry.line ?? entry.linePrefix}`,
   );
 }
@@ -69,6 +71,11 @@ assert.deepEqual(trackedOld, [`${oldName}/README.md`], "the old directory holds 
 
 const workflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/ai-os.yml"), "utf8");
 assert.match(workflow, /- "ai-os\/\*\*"/);
+assert.equal(
+  workflow.split(`- "${oldName}/**"`).length - 1,
+  2,
+  "pull_request and push must both trigger on the legacy directory so the moved-notice guard runs",
+);
 assert.match(workflow, /working-directory: ai-os\n/);
 assert.ok(!fs.existsSync(path.join(repoRoot, ".github/workflows", `${oldName}.yml`)));
 

@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - "ai-os/**"
+      - "ai-os-template/**"
       - ".github/workflows/ai-os.yml"
   push:
     branches:
       - main
     paths:
       - "ai-os/**"
+      - "ai-os-template/**"
       - ".github/workflows/ai-os.yml"
 
 jobs:
