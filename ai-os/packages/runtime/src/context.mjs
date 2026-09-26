@@ -22,8 +22,11 @@ const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 function stripComments(text) {
   let output = "";
   let block = false;
+  let regex = false;
+  let regexClass = false;
   let quote = null;
   let escaped = false;
+  let canStartRegex = true;
   for (let index = 0; index < text.length; index += 1) {
     const current = text[index];
     const next = text[index + 1];
@@ -41,12 +44,28 @@ function stripComments(text) {
       output += current;
       if (escaped) escaped = false;
       else if (current === "\\") escaped = true;
-      else if (current === quote) quote = null;
+      else if (current === quote) {
+        quote = null;
+        canStartRegex = false;
+      }
+      continue;
+    }
+    if (regex) {
+      output += current;
+      if (escaped) escaped = false;
+      else if (current === "\\") escaped = true;
+      else if (regexClass && current === "]") regexClass = false;
+      else if (!regexClass && current === "[") regexClass = true;
+      else if (!regexClass && current === "/") {
+        regex = false;
+        canStartRegex = false;
+      }
       continue;
     }
     if (current === "\"" || current === "'" || current === "`") {
       quote = current;
       output += current;
+      canStartRegex = false;
     } else if (current === "/" && next === "*") {
       block = true;
       output += "  ";
@@ -58,8 +77,12 @@ function stripComments(text) {
         output += " ";
         index += 1;
       }
+    } else if (current === "/" && canStartRegex) {
+      regex = true;
+      output += current;
     } else {
       output += current;
+      if (!/\s/.test(current)) canStartRegex = /[=([{,:;!?&|+\-*%^~<>]/.test(current);
     }
   }
   return output;

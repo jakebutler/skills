@@ -23,6 +23,7 @@ try {
   write("scripts/alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function aliasRow(row) {", "  return makeSlug(row.title);", "}", ""].join("\n"));
   write("scripts/comment-alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function commentAliasRow(row) {", "  return makeSlug(row.title);", "}", "// import { unrelated as makeSlug } from \"../src/other.mjs\";", ""].join("\n"));
   write("scripts/block-comment-alias.mjs", ["/*", "import { unrelated as makeSlug } from \"../src/other.mjs\";", "*/", "import { slugify as makeSlug } from \"../src/slug.mjs\";", "export function blockCommentAliasRow(row) {", "  return makeSlug(row.title);", "}", ""].join("\n"));
+  write("scripts/regex-alias.mjs", ["import { slugify as makeSlug } from \"../src/slug.mjs\";", "const matcher = /[/*]/;", "export function regexAliasRow(row) {", "  return matcher.test(row.title) ? makeSlug(row.title) : row.title;", "}", ""].join("\n"));
   git("init", "-q");
   git("config", "user.email", "t@example.invalid");
   git("config", "user.name", "t");
@@ -35,6 +36,7 @@ try {
   const aliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/alias.mjs" }] });
   const commentAliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/comment-alias.mjs" }] });
   const blockCommentAliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/block-comment-alias.mjs" }] });
+  const regexAliasWider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/regex-alias.mjs" }] });
   assert.deepEqual(index.errors, []);
   assert.throws(() => indexSnapshot({ repoRoot: repo, tree: "HEAD", scope: taskScope }), /git tree id/);
   const symbols = index.chunks.map((chunk) => chunk.symbol);
@@ -145,6 +147,9 @@ try {
   const blockCommentAliased = assembleContext({ ...base, pinned: ["slugify"], wider: blockCommentAliasWider });
   assert.equal(blockCommentAliased.status, "needs-expansion");
   assert.deepEqual(blockCommentAliased.expansionRequests.map((request) => request.path), ["scripts/block-comment-alias.mjs"]);
+  const regexAliased = assembleContext({ ...base, pinned: ["slugify"], wider: regexAliasWider });
+  assert.equal(regexAliased.status, "needs-expansion");
+  assert.deepEqual(regexAliased.expansionRequests.map((request) => request.path), ["scripts/regex-alias.mjs"]);
 
   // Mandatory and critical content never gets truncated to fit: decompose instead.
   const tiny = assembleContext({ ...base, pinned: ["slugify"], budgetTokens: 40 });
