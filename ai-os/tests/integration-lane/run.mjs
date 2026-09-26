@@ -16,7 +16,7 @@ const write = (dir, file, text) => {
 const identity = (model) => observeIdentity({ host: "opencode", sessionId: `s-${model}`, observedModel: model, provider: "digitalocean", evidenceSource: "host-session-header" });
 const checks = [{ command: ["node", "run-checks.mjs"], timeoutMs: 10_000 }];
 const writeChange = (lane, taskId, holder, files) => {
-  const leased = lane.lease(taskId, { holder });
+  const leased = lane.lease(taskId, { holder, permittedPaths: Object.keys(files) });
   for (const [file, text] of Object.entries(files)) write(leased.dir, file, text);
   const patch = collectPatch(leased.dir, { baseCommit: leased.baseCommit, permittedPaths: Object.keys(files) });
   assert.equal(patch.ok, true, patch.problem);
@@ -65,6 +65,15 @@ try {
   assert.ok(runChecks(b.leased.dir, checks).every((check) => check.passed), "B passes alone");
   assert.throws(() => lane.lease("A", { holder: "someone-else" }), /already has an active writer lease/);
 
+  // A validly hashed patch is still rejected unless it is the exact patch from
+  // the leased workspace and stays within that lease's permitted paths.
+  assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("glm-5.3") }).reason, /exact patch collected from the leased workspace/);
+  const outOfScope = lane.lease("O", { holder: "worker-out", permittedPaths: ["src/**"] });
+  write(outOfScope.dir, "docs/out-of-scope.md", "must not apply\n");
+  const outPatch = collectPatch(outOfScope.dir, { baseCommit: outOfScope.baseCommit, permittedPaths: ["src/**"] });
+  assert.equal(outPatch.ok, false);
+  assert.match(lane.submit({ taskId: "O", leaseId: outOfScope.leaseId, baseCommit: outOfScope.baseCommit, patch: outPatch.patch, patchHash: crypto.createHash("sha256").update(outPatch.patch).digest("hex"), identity: identity("glm-5.3") }).reason, /outside permitted paths/);
+
   // Bound submissions: wrong base, wrong hash and duplicates are quarantined.
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: "0".repeat(40), patch: a.patch.patch, patchHash: a.patch.patchHash, identity: identity("glm-5.3") }).reason, /differs from the lease base/);
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: a.patch.patch, patchHash: "f".repeat(64), identity: identity("glm-5.3") }).reason, /does not match its hash/);
@@ -72,6 +81,7 @@ try {
   assert.equal(lane.submit({ taskId: "B", leaseId: b.leased.leaseId, baseCommit: b.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("kimi-k3") }).accepted, true, "disjoint work applies on top");
 
   // The bad interaction only shows in the combined state.
+  assert.throws(() => lane.integrate({ checks: [] }), /at least one combined check/);
   const first = lane.integrate({ checks });
   assert.equal(first.status, "combined-checks-failed");
   assert.deepEqual(first.includes, ["sub-1", "sub-2"]);
@@ -102,7 +112,7 @@ try {
   // Late work: a revoked holder cannot apply work or release its successor's lease.
   const late = writeChange(lane, "L", "worker-slow", { "docs/late.md": "late\n" });
   lane.revoke("L", "lease expired");
-  const successor = lane.lease("L", { holder: "worker-new" });
+  const successor = lane.lease("L", { holder: "worker-new", permittedPaths: ["docs/**"] });
   const headBeforeLate = lane.head();
   const lateSubmit = lane.submit({ taskId: "L", leaseId: late.leased.leaseId, baseCommit: late.leased.baseCommit, patch: late.patch.patch, patchHash: late.patch.patchHash, identity: identity("glm-5.3") });
   assert.match(lateSubmit.reason, /stale or revoked lease/);
@@ -111,13 +121,18 @@ try {
   assert.equal(lane.head(), headBeforeLate, "late work changed nothing");
 
   // Interruption: manifest and uncommitted writer work are preserved as patches.
-  const pending = lane.lease("P", { holder: "worker-p" });
+  const pending = lane.lease("P", { holder: "worker-p", permittedPaths: ["docs/**"] });
   write(pending.dir, "docs/pending.md", "in progress\n");
+  const large = lane.lease("G", { holder: "worker-large", permittedPaths: ["docs/**"] });
+  write(large.dir, "docs/large.bin", "x".repeat(2 * 1024 * 1024));
   const preservedDir = path.join(root, "preserved");
   const manifest = lane.preserve(preservedDir);
   assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${pending.leaseId}.patch`), "utf8").includes("in progress"));
+  assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${late.leased.leaseId}.patch`), "utf8").includes("late"), "superseded leases are preserved too");
+  assert.ok(fs.statSync(path.join(preservedDir, "patches", `${large.leaseId}.patch`)).size > 2 * 1024 * 1024, "large patches survive preservation");
   assert.equal(JSON.parse(fs.readFileSync(path.join(preservedDir, "manifest.json"), "utf8")).head, lane.head());
-  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
+  assert.deepEqual(manifest.quarantine.map((item) => item.reason.split(":")[0]), ["patch is not the exact patch collected from the leased workspace", "leased workspace is not an eligible patch", "patch base differs from the lease base", "patch content does not match its hash", "conflicts with accepted integration", "stale or revoked lease"]);
+  assert.ok(manifest.quarantine.every((item) => typeof item.patch === "string"), "quarantined payloads remain inspectable");
   assert.equal(manifest.cleanup.owner, "integration-lane");
   assert.equal(crypto.createHash("sha256").update(a.patch.patch).digest("hex"), manifest.submissions[0].patchHash);
 
@@ -125,6 +140,7 @@ try {
   closed = true;
   assert.throws(() => lane.integrate({ checks }), /coordinator closed: no integration/);
   assert.throws(() => lane.lease("E", { holder: "worker-e" }), /coordinator closed/);
+  assert.throws(() => lane.submit({ taskId: "P", leaseId: pending.leaseId, baseCommit: pending.baseCommit, patch: a.patch.patch, patchHash: a.patch.patchHash, identity: identity("glm-5.3") }), /coordinator closed: no patch submission/);
 
   lane.cleanup();
   assert.ok(manifest.cleanup.dirs.every((dir) => !fs.existsSync(dir)));

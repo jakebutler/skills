@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { recordAuthor, relevantFamilies, reviewEligibility } from "./policy.mjs";
-import { prepareWorkspace, runChecks } from "./worker.mjs";
+import { collectPatch, prepareWorkspace, runChecks } from "./worker.mjs";
 
 // Parallel isolated writers and a single integration lane (S12). Writers work in
 // their own cloned workspaces under single-writer leases; bounded patches bound to
@@ -12,7 +12,7 @@ import { prepareWorkspace, runChecks } from "./worker.mjs";
 // outside-family coverage. Nothing here writes into the user's checkout.
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
-const git = (cwd, args, input) => execFileSync("git", args, { cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] });
+const git = (cwd, args, input) => execFileSync("git", args, { cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
 
 // Conservative overlap: the part of each path pattern before its first glob
 // character is compared as a prefix. A task with no paths (or "**") is ambiguous and
@@ -68,6 +68,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
   git(integration.dir, ["config", "user.email", "integration@ai-os.invalid"]);
   git(integration.dir, ["config", "user.name", "ai-os integration lane"]);
   const leases = new Map(); // taskId -> current lease
+  const leaseHistory = [];
   const submissions = [];
   const quarantine = [];
   const candidates = [];
@@ -81,13 +82,15 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
 
   // One writer per task workspace. A lease starts from the current integration head,
   // so a writer resolving a conflict works on top of accepted work.
-  function lease(taskId, { holder }) {
+  function lease(taskId, { holder, permittedPaths }) {
     refuseIfClosed("new writer leases or dependent launches");
     const current = leases.get(taskId);
     if (current && current.state === "active") throw new Error(`task ${taskId} already has an active writer lease`);
+    if (!Array.isArray(permittedPaths) || !permittedPaths.length) throw new Error("writer lease needs permitted paths");
     const workspace = prepareWorkspace({ sourceRepo: integration.dir, baseCommit: head, root });
     owned.push(workspace.dir);
-    const record = { leaseId: `lease-${(sequence += 1)}`, taskId, holder, base: head, dir: workspace.dir, state: "active" };
+    const record = { leaseId: `lease-${(sequence += 1)}`, taskId, holder, permittedPaths: [...permittedPaths], base: head, dir: workspace.dir, state: "active" };
+    leaseHistory.push(record);
     leases.set(taskId, record);
     return { leaseId: record.leaseId, dir: record.dir, baseCommit: record.base };
   }
@@ -105,19 +108,28 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (current?.state === "active") Object.assign(current, { state: "revoked", reason });
   }
 
-  const reject = (entry, reason) => {
-    quarantine.push({ ...entry, reason });
+  const reject = (entry, reason, payload = entry.patch) => {
+    quarantine.push({ ...entry, patch: payload ?? null, reason });
     return { accepted: false, reason };
   };
 
   // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
   function submit({ taskId, leaseId, baseCommit: patchBase, patch, patchHash, identity, attemptId }) {
-    const entry = { taskId, leaseId, patchHash, base: patchBase, at: Date.now() };
+    const entry = { taskId, leaseId, patchHash, base: patchBase, patch, at: Date.now() };
+    refuseIfClosed("patch submission");
     const current = leases.get(taskId);
     if (!current || current.leaseId !== leaseId || current.state !== "active") return reject(entry, "stale or revoked lease: late work is kept, never applied");
     if (patchBase !== current.base) return reject(entry, "patch base differs from the lease base: produce a new candidate");
     if (sha256(patch) !== patchHash) return reject(entry, "patch content does not match its hash");
     if (submissions.some((item) => item.patchHash === patchHash)) return reject(entry, "duplicate of accepted work");
+    let collected;
+    try {
+      collected = collectPatch(current.dir, { baseCommit: current.base, permittedPaths: current.permittedPaths });
+    } catch {
+      return reject(entry, "leased workspace could not be inspected: produce a new candidate");
+    }
+    if (!collected.ok) return reject(entry, `leased workspace is not an eligible patch: ${collected.problem}`);
+    if (collected.patchHash !== patchHash || collected.patch !== patch) return reject(entry, "patch is not the exact patch collected from the leased workspace");
     try {
       git(integration.dir, ["apply", "--check", "--binary", "-"], patch);
     } catch {
@@ -136,6 +148,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
   function integrate({ checks }) {
     refuseIfClosed("integration");
     if (!submissions.length) throw new Error("nothing accepted to integrate");
+    if (!Array.isArray(checks) || !checks.length) throw new Error("at least one combined check is required");
     const results = runChecks(integration.dir, checks);
     const candidate = {
       id: `candidate-${candidates.length + 1}`,
@@ -160,9 +173,9 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       format: "ai-os-integration-manifest-v1",
       baseCommit: integration.baseCommit,
       head,
-      leases: [...leases.values()].map(({ leaseId, taskId, holder, base, state, reason }) => ({ leaseId, taskId, holder, base, state, reason: reason ?? null })),
+      leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths, base, state, reason: reason ?? null })),
       submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families })),
-      quarantine: quarantine.map(({ taskId, leaseId, patchHash, reason }) => ({ taskId, leaseId, patchHash, reason })),
+      quarantine: quarantine.map(({ taskId, leaseId, patchHash, patch, reason }) => ({ taskId, leaseId, patchHash, patch, reason })),
       candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes })),
       cleanup: { owner: "integration-lane", dirs: [...owned] },
     };
@@ -171,7 +184,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
   // On interruption: keep the manifest and every writer's uncommitted work as patches.
   function preserve(dir) {
     fs.mkdirSync(path.join(dir, "patches"), { recursive: true });
-    for (const record of leases.values()) {
+    for (const record of leaseHistory) {
       if (!fs.existsSync(record.dir)) continue;
       git(record.dir, ["add", "-A"]);
       const patch = git(record.dir, ["diff", "--cached", "--binary", record.base]);
