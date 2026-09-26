@@ -82,7 +82,15 @@ function stripComments(text) {
       output += current;
     } else {
       output += current;
-      if (!/\s/.test(current)) canStartRegex = /[=([{,:;!?&|+\-*%^~<>]/.test(current);
+      if (!/\s/.test(current)) {
+        // A postfix ++/-- leaves the parser in an expression-ending state;
+        // the following slash is division, not a regex literal. Without this
+        // small token check, a division immediately before a block comment can
+        // cause the comment scanner to treat the comment as regex text.
+        const previous = text[index - 1];
+        const postfix = (current === "+" && previous === "+") || (current === "-" && previous === "-");
+        canStartRegex = postfix ? false : /[=([{,:;!?&|+\-*%^~<>]/.test(current);
+      }
     }
   }
   return output;
