@@ -6,7 +6,13 @@ const root = path.resolve(import.meta.dirname, "../..");
 const read = (relativePath) =>
   fs.readFileSync(path.join(root, relativePath), "utf8");
 
-const canonical = read("root/AGENTS.template.md");
+// The throughput policy moved verbatim from the root into the mandatory work-loop
+// fragment (S07); the canonical text is the root plus its mandatory fragments.
+const mandatoryFragments = [
+  "packages/runtime/instructions/fragments/work-loop.md",
+  "packages/runtime/instructions/fragments/ceremony.md",
+];
+const canonical = [read("root/AGENTS.template.md"), ...mandatoryFragments.map(read)].join("\n");
 for (const required of [
   "breadth-first inspection",
   "one implementation batch",
@@ -21,6 +27,7 @@ for (const required of [
 
 const activeGuidance = [
   "root/AGENTS.template.md",
+  ...fs.readdirSync(path.join(root, "packages/runtime/instructions/fragments")).map((file) => `packages/runtime/instructions/fragments/${file}`),
   "root/CLAUDE.template.md",
   "routing/complexity-rubric.md",
   "routing/review-convergence.md",

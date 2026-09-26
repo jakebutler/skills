@@ -64,7 +64,7 @@ architecture or system design, and Sonnet writes copy from a bounded brief. Clau
 becomes the fallback orchestrator only when Codex is unavailable and the user accepts
 Anthropic quota use.
 
-Follow the delegation contract and return-packet format in `AGENTS.md` § Delegation.
+Follow the delegation contract and return-packet format in the `delegation` instruction fragment (listed by `ai-os instructions`).
 Return decisions, evidence, risks, and the next action to the Sol orchestrator. Do not
 expand a consultation packet into repo-wide implementation work.
 

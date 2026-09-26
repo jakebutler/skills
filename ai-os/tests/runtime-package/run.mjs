@@ -67,7 +67,7 @@ try {
   assert.equal(artifactIntegrity(artifactPath), pin.integrity);
   assert.equal(pin.protocolVersion, CLIENT_PROTOCOL_VERSION);
   for (const file of files) {
-    assert.match(file, /^(package\.json|build-identity\.json|README\.md|bin\/[^/]+\.mjs|src\/[^/]+\.mjs)$/, `unexpected artifact file ${file}`);
+    assert.match(file, /^(package\.json|build-identity\.json|README\.md|bin\/[^/]+\.mjs|src\/[^/]+\.mjs|instructions\/registry\.json|instructions\/fragments\/[a-z-]+\.md)$/, `unexpected artifact file ${file}`);
   }
   assert.ok(files.includes("build-identity.json"));
   const extractDir = path.join(temp, "extract");

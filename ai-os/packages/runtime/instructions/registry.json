@@ -1,0 +1,222 @@
+{
+  "version": "1",
+  "description": "AI OS instruction fragments. Mandatory fragments and predicate matches are always loaded; fragments carry guidance only, never authority.",
+  "budgets": {
+    "rootMaxLines": 200,
+    "autoLoadMaxBytes": 16000,
+    "manifestMaxBytes": 48000
+  },
+  "fragments": [
+    {
+      "id": "work-loop",
+      "version": "1",
+      "path": "fragments/work-loop.md",
+      "status": "active",
+      "mandatory": true,
+      "digest": "sha256:0a592197626088bf32d17cf63337588bdafde2d279440a6c51fe60806dcdf4d3"
+    },
+    {
+      "id": "ceremony",
+      "version": "1",
+      "path": "fragments/ceremony.md",
+      "status": "active",
+      "mandatory": true,
+      "digest": "sha256:dd41ace6ab83f0abc4db430a7af4bc6ae279d42d5f2129a4583729e03f08224a"
+    },
+    {
+      "id": "doc-map",
+      "version": "1",
+      "path": "fragments/doc-map.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:4bcaf878602f59961079882a36b35f67b94bcf5790f32483cc8b2575a4a5a646",
+      "when": {
+        "taskClasses": [
+          "plan",
+          "investigate",
+          "implement",
+          "bug-fix",
+          "refactor",
+          "migration",
+          "performance"
+        ]
+      }
+    },
+    {
+      "id": "workflows",
+      "version": "1",
+      "path": "fragments/workflows.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:39312ed9910f18c8e4e1a7bd6468b998c9c63337530ea11f759cf48b83d7d0fe",
+      "when": {
+        "taskClasses": [
+          "plan",
+          "review"
+        ],
+        "roles": [
+          "coordinator"
+        ]
+      }
+    },
+    {
+      "id": "verification",
+      "version": "1",
+      "path": "fragments/verification.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:a2511fe97c5cd439bbbfd4d75fddafcc3a573a7055328ef1f430b2ddd301707c",
+      "when": {
+        "taskClasses": [
+          "implement",
+          "bug-fix",
+          "refactor",
+          "migration",
+          "performance"
+        ]
+      }
+    },
+    {
+      "id": "delegation",
+      "version": "1",
+      "path": "fragments/delegation.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:46cff9a98a9c35a38ac9fc28a322ed1da49e7384c46da03dd3211ccace325b73",
+      "when": {
+        "roles": [
+          "coordinator"
+        ]
+      }
+    },
+    {
+      "id": "worktrees",
+      "version": "1",
+      "path": "fragments/worktrees.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:56abeaeadd44cc851d795c9a476e9fde1e7cceec8cef15d1c40559174d01e500",
+      "when": {
+        "effects": [
+          "worktree"
+        ]
+      }
+    },
+    {
+      "id": "repo-standards",
+      "version": "1",
+      "path": "fragments/repo-standards.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:e807de5beb393e38f706ecc0b95b0bd39cdd57c3c8ba0921c9f203d0150986b1",
+      "when": {
+        "taskClasses": [
+          "implement",
+          "bug-fix",
+          "refactor",
+          "migration",
+          "performance"
+        ]
+      }
+    },
+    {
+      "id": "convex-backend",
+      "version": "1",
+      "path": "fragments/convex-backend.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:9e13c2aa43ced969c43d448791d9334d6ec91f103d1a12cd42db19b40841deef",
+      "when": {
+        "stacks": [
+          "convex"
+        ],
+        "paths": [
+          "convex/**"
+        ]
+      }
+    },
+    {
+      "id": "ui",
+      "version": "1",
+      "path": "fragments/ui.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:d0989d8ddfdef8ba0529b2dda33450377b78ad946d27baf8677c24bd54c811b3",
+      "when": {
+        "surfaces": [
+          "ui"
+        ],
+        "paths": [
+          "**/*.tsx",
+          "**/*.jsx",
+          "**/*.css",
+          "app/**",
+          "components/**"
+        ]
+      }
+    },
+    {
+      "id": "migrations",
+      "version": "1",
+      "path": "fragments/migrations.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:9dc99796b7476bad120af4c405f8ab4e24cdf6a716fe7ba7ec48212d0819328a",
+      "when": {
+        "taskClasses": [
+          "migration"
+        ],
+        "paths": [
+          "**/migrations/**"
+        ],
+        "effects": [
+          "data-migration"
+        ]
+      },
+      "requires": [
+        "verification"
+      ]
+    },
+    {
+      "id": "auth",
+      "version": "1",
+      "path": "fragments/auth.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:2a94064cd5ca5e9e0eed1f7609474e202caa60c585387e291502e8b6d9718949",
+      "when": {
+        "paths": [
+          "**/auth/**",
+          "**/*auth*.*"
+        ],
+        "effects": [
+          "auth"
+        ]
+      }
+    },
+    {
+      "id": "lab-participant",
+      "version": "1",
+      "path": "fragments/lab-participant.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:46f245ffd1f9b4c972ee2010f9ba4fc7a996d8d837a45e72fea19aa627e27085",
+      "when": {
+        "lab": true
+      }
+    },
+    {
+      "id": "supplied-copy",
+      "version": "1",
+      "path": "fragments/supplied-copy.md",
+      "status": "active",
+      "mandatory": false,
+      "digest": "sha256:b8440518f8c1d5deb645e17368b675873576f9c717f6a1b00651bc202e144332",
+      "when": {
+        "copy": [
+          "supplied"
+        ]
+      }
+    }
+  ]
+}

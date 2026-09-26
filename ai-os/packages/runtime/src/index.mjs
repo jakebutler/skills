@@ -9,6 +9,7 @@ export * from "./do-catalog.mjs";
 export * from "./do-transport.mjs";
 export * from "./families.mjs";
 export * from "./hosts.mjs";
+export * from "./instructions.mjs";
 export * from "./lifecycle.mjs";
 export * from "./policy.mjs";
 export * from "./protocol.mjs";
