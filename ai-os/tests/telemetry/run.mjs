@@ -243,6 +243,11 @@ incompleteProviderMetadata.emit({ kind: "reservation", attemptId: "attempt-metad
 incompleteProviderMetadata.emit({ kind: "reservation", attemptId: "attempt-metadata", details: { permitId: "permit-metadata" }, cost: { credits: 1 } });
 assert.equal(incompleteProviderMetadata.report().reconciliation.reservations, 1, "missing provider metadata does not split a lifecycle duplicate");
 
+const explicitDistinctLifecycleKeys = createTelemetryLedger();
+explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-explicit", taskId: "task-explicit", attemptId: "attempt-explicit", inferenceId: "inference-explicit", details: { permitId: "permit-explicit" }, dedupKey: "reservation:one", cost: { credits: 1 } });
+explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-explicit", taskId: "task-explicit", attemptId: "attempt-explicit", inferenceId: "inference-explicit", details: { permitId: "permit-explicit" }, dedupKey: "reservation:two", cost: { credits: 1 } });
+assert.equal(explicitDistinctLifecycleKeys.report().reconciliation.reservations, 2, "unrelated explicit lifecycle keys remain separate");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];
