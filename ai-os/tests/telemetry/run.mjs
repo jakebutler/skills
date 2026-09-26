@@ -157,8 +157,8 @@ assert.equal(invalidPermitReport.attempts.unknown, 1, "an invalid permit cannot 
 
 const invalidMarkerCollision = createTelemetryLedger();
 invalidMarkerCollision.emit({ kind: "reservation", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "bad permit!" }, cost: { credits: 1 } });
-invalidMarkerCollision.emit({ kind: "reservation", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "invalid:5671e89878fa30fffbebf3b2f0124fd8" }, cost: { credits: 1 } });
-invalidMarkerCollision.emit({ kind: "settlement", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "invalid:5671e89878fa30fffbebf3b2f0124fd8" }, outcome: "success" });
+invalidMarkerCollision.emit({ kind: "reservation", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "_invalid:5671e89878fa30fffbebf3b2f0124fd8" }, cost: { credits: 1 } });
+invalidMarkerCollision.emit({ kind: "settlement", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "_invalid:5671e89878fa30fffbebf3b2f0124fd8" }, outcome: "success" });
 const markerReport = invalidMarkerCollision.report();
 assert.equal(markerReport.reconciliation.reservations, 2, "invalid redaction markers cannot collide with valid permit IDs");
 assert.equal(markerReport.reconciliation.reconciled, false);
@@ -169,6 +169,21 @@ providerCompletesHostAttempt.emit({ kind: "attempt", inferenceId: "inference-pro
 const providerAttemptReport = providerCompletesHostAttempt.report();
 assert.equal(providerAttemptReport.eventCount, 1, "provider and host attempt observations retain one lifecycle record");
 assert.equal(providerAttemptReport.attempts.succeeded, 1, "provider outcome survives host permit metadata");
+
+const distinctPermittedAttempts = createTelemetryLedger();
+distinctPermittedAttempts.emit({ kind: "attempt", inferenceId: "inference-permits", details: { permitId: "permit-one" }, outcome: "failure" });
+distinctPermittedAttempts.emit({ kind: "attempt", inferenceId: "inference-permits", details: { permitId: "permit-two" }, outcome: "success" });
+const distinctAttemptReport = distinctPermittedAttempts.report();
+assert.equal(distinctAttemptReport.attempts.denominator, 2, "attempts under distinct permits remain separate");
+assert.equal(distinctAttemptReport.attempts.succeeded, 1);
+assert.equal(distinctAttemptReport.attempts.failed, 1);
+
+const parentSnapshotMerge = createTelemetryLedger();
+parentSnapshotMerge.emit({ kind: "attempt", inferenceId: "inference-snapshot", details: { permitId: "permit-snapshot" } });
+const oldSnapshotAttempt = { ...parentSnapshotMerge.snapshot().events[0], dedupKey: "inference:inference-snapshot:attempt" };
+const snapshotMergeReport = buildTelemetryReport({ events: [oldSnapshotAttempt, { kind: "provider-observation", inferenceId: "inference-snapshot", outcome: "success" }] });
+assert.equal(snapshotMergeReport.eventCount, 1, "provider observations merge with parent snapshots despite old dedup keys");
+assert.equal(snapshotMergeReport.attempts.succeeded, 1);
 
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });

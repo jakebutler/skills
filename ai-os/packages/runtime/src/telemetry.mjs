@@ -82,7 +82,7 @@ const DETAIL_ENUMS = Object.freeze({
 });
 const DETAIL_ID_KEYS = new Set(["candidateId", "permitId", "settlementId"]);
 const SAFE_DETAIL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const REDACTED_DETAIL_ID = /^_invalid:[a-f0-9]{32}$/;
+const REDACTED_DETAIL_ID = Object.freeze({ kind: "redacted-id-v1" });
 const SAFE_CONFLICT_PATH = /^event\.(?:schemaVersion|eventId|dedupKey|at|policyVersion|sessionId|taskId|attemptId|kind|purpose|funding|resourceCategory|outcome|scope|scope\.(?:projectId|audience|lab|lab\.(?:campaign|arm|trial))|source\.(?:kind|name|version)|request\.(?:host|provider|model|family|inferenceId)|usageRequested\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|usageReturned\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|cost\.(?:credits|cashEquivalentUsd|actualCashUsd)|time\.(?:latencyMs|queueDelayMs|humanEvalMinutes|overheadMs)|details\.(?:acceptedChange|attemptKind|candidateId|checksPassed|checksTotal|contextOmission|criticalContextOmission|failureClass|findingsCount|falsePositiveFindings|confirmedFindings|intervention|modelFamily|outcomeClass|permitId|rework|reviewDisposition|role|severeDefect|severity|settlementId|status)|duplicateReports|reportedSources)$/;
 const TELEMETRY_OUTCOMES = new Set(["success", "succeeded", "passed", "accepted", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "partial", "truncated", "results", "no-results"]);
 const KIND_PRIORITY = Object.freeze({
@@ -108,6 +108,8 @@ const safeId = (value) => {
   return text && text.length <= 256 ? text : null;
 };
 const digest = (value) => crypto.createHash("sha256").update(value).digest("hex");
+const redactedDetailId = (key, value) => ({ kind: REDACTED_DETAIL_ID.kind, digest: digest(`${key}:${typeof value}:${String(value)}`).slice(0, 32) });
+const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind && /^[a-f0-9]{32}$/.test(value.digest);
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
@@ -155,7 +157,11 @@ function redactDetails(details) {
     if (DETAIL_BOOLEAN_KEYS.has(key) && typeof value === "boolean") output[key] = value;
     else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
-    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string") output[key] = SAFE_DETAIL_ID.test(value) || REDACTED_DETAIL_ID.test(value) ? value : `_invalid:${digest(`${key}:${value}`).slice(0, 32)}`;
+    else if (DETAIL_ID_KEYS.has(key)) {
+      if (isRedactedDetailId(value)) output[key] = { kind: value.kind, digest: value.digest };
+      else if (typeof value === "string" && SAFE_DETAIL_ID.test(value)) output[key] = value;
+      else if (value !== null && value !== undefined) output[key] = redactedDetailId(key, value);
+    }
   }
   return output;
 }
@@ -217,7 +223,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
   // inference is retried under another permit. Provider observations and host
   // attempts intentionally share the inference identity so the provider can
   // complete an attempt that did not report the permit.
-  const lifecyclePermit = ["reservation", "settlement"].includes(kind) ? details.permitId ?? null : null;
+  const lifecyclePermit = ["reservation", "settlement", "attempt"].includes(kind) ? details.permitId ?? null : null;
   const lifecycleIdentity = [inferenceId, inferenceDedupKind, lifecyclePermit];
   const dedupKey = safeId(value.dedupKey)
     ?? (inferenceId ? `inference:${digest(JSON.stringify(lifecycleIdentity))}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
@@ -284,11 +290,31 @@ function clone(value) {
 export function createTelemetryLedger({ now = () => Date.now(), source = null, policyVersion = "unknown" } = {}) {
   const events = new Map();
   let duplicateReports = 0;
+  const observationMatch = (event) => {
+    if (!event.request.inferenceId || !["attempt", "provider-observation"].includes(event.kind)) return null;
+    const candidates = [...events.values()].filter((existing) => existing.kind !== event.kind
+      && ["attempt", "provider-observation"].includes(existing.kind)
+      && existing.sessionId === event.sessionId
+      && existing.taskId === event.taskId
+      && existing.request.inferenceId === event.request.inferenceId
+      && compatibleLifecycle(existing, event));
+    return candidates.length === 1 ? candidates[0] : null;
+  };
   const ingestOne = (input) => {
     const event = normalizeTelemetryEvent(input, { now, source, policyVersion });
     const existing = events.get(event.dedupKey);
-    if (!existing) events.set(event.dedupKey, event);
-    else {
+    if (!existing) {
+      const observation = observationMatch(event);
+      if (!observation) events.set(event.dedupKey, event);
+      else {
+        events.delete(observation.dedupKey);
+        const merged = mergeEvent(observation, event);
+        const key = event.kind === "attempt" ? event.dedupKey : observation.dedupKey;
+        merged.dedupKey = key;
+        events.set(key, merged);
+        duplicateReports += 1;
+      }
+    } else {
       events.set(event.dedupKey, mergeEvent(existing, event));
       duplicateReports += 1;
     }
@@ -371,13 +397,19 @@ function reconciliationKey(event) {
   return lifecycleKey(event, kind, id);
 }
 
+function sameLifecycleIdentity(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
+}
+
 function compatibleLifecycle(reservation, settlement) {
   const reservationInference = reservation.request.inferenceId;
   const settlementInference = settlement.request.inferenceId;
   const reservationPermit = reservation.details.permitId;
   const settlementPermit = settlement.details.permitId;
   return (!reservationInference || !settlementInference || reservationInference === settlementInference)
-    && (!reservationPermit || !settlementPermit || reservationPermit === settlementPermit);
+    && (!reservationPermit || !settlementPermit || sameLifecycleIdentity(reservationPermit, settlementPermit));
 }
 
 // Return edges that are present in every maximum matching for a bucket. A
