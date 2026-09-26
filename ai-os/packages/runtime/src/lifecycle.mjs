@@ -1,0 +1,277 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+// Coordinator session lifecycle, independent of task outcome.
+//   active -> draining (close) -> paused      bounded finish of admitted attempts
+//   active|draining -> cancelled (cancel)     stop, preserve partial/unknown outcomes
+// Neither path starts new coordination or unattended work.
+
+export const SESSION_STATES = Object.freeze(["active", "draining", "paused", "cancelled"]);
+
+// Steps an admitted attempt may take while draining, inside its original envelope.
+export const DRAIN_ALLOWED_STEPS = Object.freeze(["model-call", "tool", "edit", "check", "checkpoint", "finish-review"]);
+// Never allowed after close, whatever budget remains.
+export const DRAIN_FORBIDDEN_STEPS = Object.freeze([
+  "new-attempt",
+  "new-review",
+  "retry",
+  "repair",
+  "reroute",
+  "subagent",
+  "replacement-coordinator",
+  "start-queued-task",
+  "integrate",
+  "push",
+  "merge",
+  "deploy",
+  "publish",
+  "extend-budget",
+  "extend-deadline",
+  "widen-scope",
+]);
+
+export function createSession({ dispatcher, supervisor = { kind: "in-process", survivesParent: false }, now = () => Date.now() }) {
+  let state = "active";
+  let cutoff = null;
+  const attempts = new Map(); // attemptId -> { permitId, routeId, deadline, leaseExpiresAt, continuation, status, cancel }
+  const log = [];
+
+  function register({ attemptId, permitId, routeId, deadline, leaseExpiresAt, continuation = null, cancel = null }) {
+    if (state !== "active") throw new Error(`session is ${state}; no new attempts`);
+    attempts.set(attemptId, { attemptId, permitId, routeId, deadline, leaseExpiresAt, continuation, cancel, status: "registered", revoked: false });
+    return attemptId;
+  }
+
+  // A runner re-checks authority immediately before starting effects.
+  function start(attemptId) {
+    const attempt = attempts.get(attemptId);
+    if (!attempt) throw new Error(`unknown attempt ${attemptId}`);
+    if (state !== "active") {
+      if (attempt.status === "registered") {
+        dispatcher.release(attempt.permitId);
+        attempt.status = "not-started-after-close";
+      }
+      return { ok: false, reason: `session is ${state}; queued or claimed-but-unlaunched work waits` };
+    }
+    dispatcher.enter(attempt.permitId);
+    attempt.status = "running";
+    return { ok: true };
+  }
+
+  function close() {
+    if (state !== "active") return { state, admitted: [], interrupted: [] };
+    dispatcher.close();
+    state = "draining";
+    cutoff = now();
+    const admitted = [];
+    const interrupted = [];
+    for (const attempt of attempts.values()) {
+      if (attempt.status === "registered") {
+        dispatcher.release(attempt.permitId);
+        attempt.status = "not-started-after-close";
+      } else if (attempt.status === "running") {
+        // Only a supervisor that outlives the coordinator can honestly drain.
+        if (supervisor.survivesParent) {
+          attempt.status = "draining";
+          admitted.push(attempt.attemptId);
+        } else {
+          attempt.status = "interrupted";
+          interrupted.push(attempt.attemptId);
+        }
+      }
+    }
+    log.push({ at: cutoff, event: "close", admitted, interrupted, supervisor: supervisor.kind });
+    if (!admitted.length) state = "paused";
+    return { state, cutoff, admitted, interrupted };
+  }
+
+  function authorizeStep(attemptId, { kind, routeId = null }) {
+    const attempt = attempts.get(attemptId);
+    const deny = (reason) => ({ ok: false, reason });
+    if (!attempt) return deny("unknown attempt");
+    if (state === "cancelled") return deny("session cancelled");
+    if (attempt.revoked) return deny("attempt authority revoked");
+    if (DRAIN_FORBIDDEN_STEPS.includes(kind) && state !== "active") return deny(`${kind} is not allowed after close`);
+    if (!DRAIN_ALLOWED_STEPS.includes(kind) && !DRAIN_FORBIDDEN_STEPS.includes(kind)) return deny(`unknown step ${kind}`);
+    if (state === "active") return attempt.status === "running" ? { ok: true } : deny(`attempt is ${attempt.status}`);
+    if (attempt.status !== "draining") return deny(`attempt is ${attempt.status}`);
+    const time = now();
+    if (time >= attempt.deadline) return deny("absolute deadline reached");
+    if (time >= attempt.leaseExpiresAt) return deny("lease expired");
+    if (kind === "model-call" && routeId !== attempt.routeId) return deny("a draining attempt keeps its original route");
+    return { ok: true };
+  }
+
+  // Renewal only under a continuation rule authorized before close, within the deadline.
+  function renewLease(attemptId, requestedUntil) {
+    const attempt = attempts.get(attemptId);
+    if (!attempt || attempt.revoked || state === "cancelled") return { ok: false, reason: "no authority" };
+    if (state !== "active") {
+      const rule = attempt.continuation;
+      if (!rule || !(rule.authorizedAt <= cutoff)) return { ok: false, reason: "no continuation rule authorized before close" };
+      const until = Math.min(requestedUntil, attempt.deadline, now() + rule.maxExtensionMs);
+      if (until <= attempt.leaseExpiresAt) return { ok: false, reason: "renewal would not extend within the original envelope" };
+      attempt.leaseExpiresAt = until;
+      return { ok: true, leaseExpiresAt: until };
+    }
+    attempt.leaseExpiresAt = Math.min(requestedUntil, attempt.deadline);
+    return { ok: true, leaseExpiresAt: attempt.leaseExpiresAt };
+  }
+
+  function revoke(attemptId) {
+    const attempt = attempts.get(attemptId);
+    if (attempt) attempt.revoked = true;
+  }
+
+  // Report how an admitted attempt ended; drain ends when none remain.
+  function finish(attemptId, { outcome, usage = null }) {
+    const attempt = attempts.get(attemptId);
+    if (!attempt) throw new Error(`unknown attempt ${attemptId}`);
+    if (!["running", "draining", "cancel-requested", "interrupted"].includes(attempt.status)) throw new Error(`attempt is ${attempt.status}`);
+    dispatcher.settle(attempt.permitId, { outcome, usage });
+    attempt.status = `finished-${outcome}`;
+    if (state === "draining" && ![...attempts.values()].some((item) => item.status === "draining")) state = "paused";
+    return attempt.status;
+  }
+
+  // Cancel requests termination; it never finishes the assignment.
+  async function cancel() {
+    state = "cancelled";
+    dispatcher.close();
+    const requested = [];
+    for (const attempt of attempts.values()) {
+      if (attempt.status === "registered") {
+        dispatcher.release(attempt.permitId);
+        attempt.status = "not-started-after-cancel";
+      } else if (["running", "draining"].includes(attempt.status)) {
+        attempt.status = "cancel-requested";
+        let delivered = false;
+        try {
+          delivered = attempt.cancel ? Boolean(await attempt.cancel()) : false;
+        } catch {
+          delivered = false;
+        }
+        // Best effort: the provider may still complete and bill; outcome stays unknown.
+        requested.push({ attemptId: attempt.attemptId, delivered, outcome: "unknown-until-reconciled" });
+      }
+    }
+    log.push({ at: now(), event: "cancel", requested });
+    return { state, requested };
+  }
+
+  return {
+    register,
+    start,
+    close,
+    cancel,
+    authorizeStep,
+    renewLease,
+    revoke,
+    finish,
+    get state() {
+      return state;
+    },
+    get cutoff() {
+      return cutoff;
+    },
+    attempts: () => [...attempts.values()].map(({ cancel: _cancel, ...rest }) => ({ ...rest })),
+    log: () => [...log],
+  };
+}
+
+// ---- checkpoint and resume ----
+
+const CHECKPOINT_FIELDS = [
+  "taskId",
+  "sessionId",
+  "coordinatorEpochs",
+  "authorFamilies",
+  "reservedReviewerFamily",
+  "source",
+  "policyIdentity",
+  "checks",
+  "usage",
+  "reservations",
+  "attempts",
+  "outstandingProcesses",
+  "uncertainEffects",
+  "stopReason",
+  "blockers",
+  "nextAction",
+];
+
+export function buildCheckpoint(fields) {
+  const checkpoint = { format: "ai-os-checkpoint-v1", ...fields };
+  const missing = CHECKPOINT_FIELDS.filter((field) => checkpoint[field] === undefined);
+  if (missing.length) throw new Error(`checkpoint is missing ${missing.join(", ")}`);
+  for (const field of ["baseCommit", "headCommit", "patchHash"]) {
+    if (!checkpoint.source?.[field]) throw new Error(`checkpoint source needs ${field}`);
+  }
+  for (const check of checkpoint.checks) {
+    if (typeof check.command !== "string" || !Number.isInteger(check.exitCode)) throw new Error("checkpoint checks need real commands and exit codes");
+  }
+  if (typeof checkpoint.nextAction !== "string" || !checkpoint.nextAction.trim()) throw new Error("checkpoint needs an exact next action");
+  return checkpoint;
+}
+
+// Persist a checkpoint; if shared storage fails, keep local recovery evidence and
+// surface the blocker instead of pretending the checkpoint was stored.
+export async function persistCheckpoint(checkpoint, { store, localDir }) {
+  try {
+    const receipt = await store(checkpoint);
+    return { stored: true, receipt };
+  } catch (error) {
+    fs.mkdirSync(localDir, { recursive: true });
+    const file = path.join(localDir, `checkpoint-${checkpoint.taskId}-${Date.now()}.json`);
+    fs.writeFileSync(file, `${JSON.stringify(checkpoint, null, 2)}\n`);
+    return { stored: false, localRecovery: file, blocker: `shared checkpoint storage unavailable: ${error.message}` };
+  }
+}
+
+// A resume never dispatches by itself: it lists what a new, explicitly started
+// coordinator epoch must reconcile and revalidate first.
+export function resumePlan(checkpoint, { currentHeadCommit, currentPolicyIdentity, explicitResume = false }) {
+  const actions = [];
+  if (!explicitResume) actions.push("wait for an explicit resume by a new coordinator session; reconnect alone does not redispatch");
+  actions.push("bind a new coordinator epoch and keep all earlier coordinator and author families");
+  for (const effect of checkpoint.uncertainEffects) actions.push(`reconcile uncertain effect ${effect.id ?? JSON.stringify(effect)} before any retry`);
+  if (currentHeadCommit !== checkpoint.source.headCommit) actions.push("source drifted since checkpoint: freeze a new candidate and rerun affected checks and review");
+  if (currentPolicyIdentity !== checkpoint.policyIdentity) actions.push("policy changed since checkpoint: revalidate route eligibility and qualification");
+  actions.push("recompute outside-family reviewer eligibility before assigning writers");
+  for (const blocker of checkpoint.blockers) actions.push(`resolve blocker: ${blocker}`);
+  actions.push(`next action: ${checkpoint.nextAction}`);
+  return { autoDispatch: false, actions };
+}
+
+// ---- supervisor survival probe (real processes, local machine only) ----
+
+// Starts a detached child through an intermediate parent, kills the parent and
+// checks whether the child kept running. Evidence for this host only.
+export async function probeDetachedSurvival({ workDir, waitMs = 600 }) {
+  fs.mkdirSync(workDir, { recursive: true });
+  const heartbeat = path.join(workDir, "child-heartbeat");
+  const childScript = `const fs=require("fs");let n=0;const t=setInterval(()=>{fs.writeFileSync(${JSON.stringify(heartbeat)},String(++n));if(n>40)clearInterval(t)},25);`;
+  const parentScript = `const {spawn}=require("child_process");const c=spawn(process.execPath,["-e",${JSON.stringify(childScript)}],{detached:true,stdio:"ignore"});c.unref();process.stdout.write(String(c.pid));setInterval(()=>{},1000);`;
+  const parent = spawn(process.execPath, ["-e", parentScript], { stdio: ["ignore", "pipe", "ignore"] });
+  const childPid = await new Promise((resolve) => parent.stdout.once("data", (data) => resolve(Number(String(data)))));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  parent.kill("SIGKILL");
+  await new Promise((resolve) => parent.once("exit", resolve));
+  const before = fs.existsSync(heartbeat) ? Number(fs.readFileSync(heartbeat, "utf8")) : 0;
+  await new Promise((resolve) => setTimeout(resolve, waitMs / 2));
+  const after = fs.existsSync(heartbeat) ? Number(fs.readFileSync(heartbeat, "utf8")) : 0;
+  let alive = false;
+  try {
+    process.kill(childPid, 0);
+    alive = true;
+  } catch {
+    alive = false;
+  }
+  if (alive) {
+    try {
+      process.kill(childPid, "SIGTERM");
+    } catch {}
+  }
+  return { survivesParent: after > before, childPid, heartbeatsAfterParentKill: after - before, evidence: "local-process-probe" };
+}
