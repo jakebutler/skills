@@ -1,4 +1,3 @@
-import { DatabaseSync } from "node:sqlite";
 import { OUTBOX_OPERATION_ROLES, OUTBOX_OPERATIONS } from "./continuity-operations.mjs";
 
 export { OUTBOX_OPERATION_ROLES, OUTBOX_OPERATIONS } from "./continuity-operations.mjs";
@@ -21,6 +20,8 @@ export class OfflineRefusal extends Error {
 // token change on the host cannot send A's queued write as B.
 export function openLocalCache(file, { writer = null } = {}) {
   const writerKey = writer?.subject && writer?.role ? `${writer.role}:${writer.subject}` : null;
+  // Loaded on first use so importing the runtime does not load (or warn about) SQLite.
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(file);
   // Caches written by an earlier version lack principal columns. Reads are disposable;
   // queued writes are kept but stamped as legacy, so they are never replayed as
