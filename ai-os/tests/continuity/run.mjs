@@ -131,7 +131,8 @@ try {
       principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: roleClient[operation] }),
       finalizeAttempt: async (args) => { replayed.push(args.idempotencyKey); return { accepted: true }; },
     };
-    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 1, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.equal(upgradedRoleCache.wrongRoleQuarantined()[0].quarantine_original_error, "stale-revision: old cache");
     assert.deepEqual(replayed, ["new-finalize"]);
     upgradedRoleCache.close();
 
@@ -227,9 +228,11 @@ try {
     old.exec("CREATE TABLE reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key)); CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
     old.prepare("INSERT INTO reads VALUES ('k', 's', '1', NULL, 1)").run();
     old.prepare("INSERT INTO outbox (idempotency_key, operation, args, state, created_at) VALUES ('old-1', 'finalizeAttempt', '{}', 'pending', 1)").run();
+    old.prepare("INSERT INTO outbox (idempotency_key, operation, args, state, error, created_at) VALUES ('old-2', 'captureLesson', '{}', 'conflict', 'stale-revision: legacy', 2)").run();
     old.close();
     const upgraded = openLocalCache(file, { writer: { subject: "worker@machine-1", role: "worker" } });
-    assert.equal(upgraded.legacyPending(), 1);
+    assert.equal(upgraded.legacyPending(), 2);
+    assert.equal(upgraded.legacyOutbox().find((item) => item.idempotency_key === "old-2").error, "stale-revision: legacy");
     assert.equal((await upgraded.read("k", "s", null, { principal: { subject: "worker@machine-1", role: "worker" }, online: false })).missing, true);
     assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker", invoke: async () => assert.fail("legacy rows must not replay") }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
     upgraded.close();
