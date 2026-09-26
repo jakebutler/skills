@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import { buildCheckpoint, persistCheckpoint } from "./lifecycle.mjs";
 import { checkCoordinator, checkDelegatedRoute, currentCoordinator, recordAuthor, relevantFamilies, reserveReviewerFamily } from "./policy.mjs";
 import { buildReviewPacket, freezeCandidate, readiness, runReview } from "./review.mjs";
@@ -39,7 +41,7 @@ export async function runFeatureLoop({
   guidance = [],
   maxRepairs = 1,
   root,
-  localCheckpointDir = root,
+  localCheckpointDir = path.join(root ?? os.tmpdir(), "ai-os-local-checkpoints"),
   now = () => Date.now(),
 }) {
   const report = { taskId: task.id, attempts: [], reviews: [], blockers: [], status: "blocked" };
@@ -86,7 +88,11 @@ export async function runFeatureLoop({
     if (!run.interrupted) session.finish(run.attemptId, { outcome, usage });
   };
 
-  // 2. Optional grounded orientation: a dispatched, accounted delegated read.
+  // 2. Shared task state (before any delegated call, so permits fence on it).
+  const created = await state.createTask({ scope: task.scope, title: task.title, acceptance: task.acceptance, sourceIdentity: { baseCommit }, idempotencyKey: `create-${task.id}` });
+  report.sharedTaskId = created.taskId;
+
+  // 3. Optional grounded orientation: a dispatched, accounted delegated read.
   let orientationNotes = [];
   if (orientation) {
     const read = await supervised({
@@ -95,7 +101,7 @@ export async function runFeatureLoop({
       route: orientation.route,
       qualification: orientation.qualification,
       estimate: { tokens: 10_000, credits: 0.2, wallMs: 120_000 },
-      generation: 0,
+      generation: (await state.getTask(created.taskId)).generation,
       work: (signal) => orientation.reader.read({ question: orientation.question, scope: orientation.scope, signal }),
     });
     if (read.denied) return finish(block(read.denied));
@@ -105,10 +111,6 @@ export async function runFeatureLoop({
     report.orientation = { status: result.status, findings: result.findings?.length ?? 0 };
     orientationNotes = (result.findings ?? []).filter((finding) => finding.verified).map((finding) => `- ${finding.claim} (${finding.path}:${finding.startLine})`);
   }
-
-  // 3. Shared task state.
-  const created = await state.createTask({ scope: task.scope, title: task.title, acceptance: task.acceptance, sourceIdentity: { baseCommit }, idempotencyKey: `create-${task.id}` });
-  report.sharedTaskId = created.taskId;
 
   let workspace = prepareWorkspace({ sourceRepo, baseCommit, root });
   let findingsForRepair = [];
@@ -226,8 +228,8 @@ export async function runFeatureLoop({
   return finish(block("bounded repair budget exhausted"));
 
   // 6. Shared checkpoint of exactly what happened; local fallback if storage fails.
-  async function finish(finalReport) {
-    const checkpoint = buildCheckpoint({
+  function checkpointFor(finalReport) {
+    return buildCheckpoint({
       taskId: task.id,
       sessionId: currentCoordinator(provenance)?.identity.sessionId ?? "unknown",
       coordinatorEpochs: provenance.epochs.map(({ epoch: number, identity }) => ({ epoch: number, host: identity.host, observedModel: identity.observedModel })),
@@ -246,16 +248,25 @@ export async function runFeatureLoop({
       blockers: finalReport.blockers,
       nextAction: finalReport.status === "ready" ? `coordinator decides whether to integrate candidate ${candidate.id}` : `resolve: ${finalReport.blockers[0]}`,
     });
+  }
+
+  async function finish(finalReport) {
+    let checkpoint = checkpointFor(finalReport);
     if (report.sharedTaskId) {
       const body = JSON.stringify(checkpoint);
-      const stored = await persistCheckpoint(checkpoint, {
-        store: () => state.recordArtifact({ taskId: report.sharedTaskId, kind: "checkpoint", sha256: sha256(body), bytes: Buffer.byteLength(body), inline: body }),
-        localDir: localCheckpointDir,
-      });
-      if (!stored.stored) {
-        // Without the shared checkpoint the loop is not complete.
+      let storeError = null;
+      try {
+        await state.recordArtifact({ taskId: report.sharedTaskId, kind: "checkpoint", sha256: sha256(body), bytes: Buffer.byteLength(body), inline: body });
+      } catch (error) {
+        storeError = error;
+      }
+      if (storeError) {
+        // Without the shared checkpoint the loop is not complete: the local recovery
+        // evidence must say so too.
         finalReport.status = "blocked";
-        finalReport.blockers.push(stored.blocker);
+        finalReport.blockers.push(`shared checkpoint storage unavailable: ${storeError.message}`);
+        checkpoint = checkpointFor(finalReport);
+        const stored = await persistCheckpoint(checkpoint, { store: () => Promise.reject(storeError), localDir: localCheckpointDir });
         finalReport.localCheckpoint = stored.localRecovery;
       }
     }

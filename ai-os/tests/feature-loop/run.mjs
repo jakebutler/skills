@@ -10,6 +10,7 @@ import {
   createDoTransport,
   createProcessExecutor,
   createProvenance,
+  createReader,
   createSession,
   DEFAULT_POLICY,
   observeIdentity,
@@ -49,6 +50,9 @@ const candidateOf = (body) => /Candidate: (\S+)/.exec(body.messages[1].content)[
 const reply = (content) => ({ json: { model: "kimi-k3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(content) } }], usage: { prompt_tokens: 900, completion_tokens: 80, total_tokens: 980 } } });
 const server = await startFakeDoServer({
   scenarios: {
+    "loop-orient": () => ({
+      json: { model: "deepseek-v4.1-flash", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ findings: [{ claim: "slugify is an unimplemented stub", path: "src/slugify.mjs", startLine: 2, endLine: 2, quote: 'throw new Error("todo");' }], complete: true, notFound: [], uncertainty: "" }) } }], usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 } },
+    }),
     "loop-review": (body) => {
       reviewState.calls += 1;
       if (reviewState.mode === "down") return { status: 500, raw: "{}" };
@@ -62,7 +66,7 @@ const server = await startFakeDoServer({
   },
 });
 
-async function setup({ scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
+async function setup({ withOrientation = false, scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
   reviewState.calls = 0;
   const coordinatorIdentity = observeIdentity({ host: coordinatorHost, sessionId: "codex-session-1", observedModel: coordinatorHost === "codex" ? "gpt-6-sol" : "glm-5.3", provider: coordinatorHost === "codex" ? "openai" : "digitalocean", evidenceSource: "host-session-header" });
   const provenance = createProvenance("lab-task-1");
@@ -102,6 +106,15 @@ async function setup({ scenario = "implement", reviewers: reviewerModels = ["kim
       transport,
       guidance: ["tdd"],
       root,
+      orientation: withOrientation
+        ? {
+            reader: createReader({ repoRoot: source, project: "lab-demo", trial: scope.lab.trial, transport, model: "loop-orient", authorize: () => ({ ok: true }) }),
+            question: "What does src/slugify.mjs currently do?",
+            scope: [{ path: "src/slugify.mjs" }],
+            route: { ...makeRoute("deepseek-v4.1-flash", { role: "read", host: "do-transport" }), model: "loop-orient" },
+            qualification: QUALIFICATION,
+          }
+        : null,
     });
   return { run, provenance, dispatcher, session, state };
 }
@@ -140,6 +153,15 @@ try {
     assert.deepEqual(report.reviews.map((review) => review.status), ["findings", "no-findings"]);
     assert.equal(dispatcher.usage().repairs, 1);
     reviewState.mode = "clean";
+  }
+
+  // Grounded orientation runs as a dispatched delegated read after the task exists.
+  {
+    const { run, dispatcher } = await setup({ withOrientation: true });
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.deepEqual(report.orientation, { status: "results", findings: 1 });
+    assert.ok(dispatcher.permits().some((permit) => permit.role === "read" && permit.state === "success"));
   }
 
   // A repair that reproduces the same tree cannot clear the earlier P1 on it.
@@ -238,7 +260,9 @@ try {
     const report = await run();
     assert.equal(report.status, "blocked");
     assert.match(report.blockers.join(), /checkpoint storage unavailable/);
-    assert.ok(fs.existsSync(report.localCheckpoint));
+    const local = JSON.parse(fs.readFileSync(report.localCheckpoint, "utf8"));
+    assert.equal(local.stopReason, "blocked", "local recovery evidence does not claim readiness");
+    assert.match(local.nextAction, /^resolve:/);
   }
 
   // Close during review interrupts it: no readiness.
