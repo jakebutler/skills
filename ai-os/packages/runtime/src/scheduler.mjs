@@ -40,9 +40,9 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   // holding their slot and credits.
   const holding = () => [...jobs.values()].filter((job) => ["reserved", "running", "uncertain"].includes(job.state));
   // Rate windows count launches plus reservations that may launch now.
-  const recent = (modelId) => [
+  const recent = (modelId, excludeIdentity = null) => [
     ...starts.filter((start) => start.modelId === modelId && start.at > now() - WINDOW_MS),
-    ...[...jobs.values()].filter((job) => job.state === "reserved" && job.modelId === modelId).map((job) => ({ tokens: worstCaseTokens(job.estimate) })),
+    ...[...jobs.values()].filter((job) => job.state === "reserved" && job.identity !== excludeIdentity && job.modelId === modelId).map((job) => ({ tokens: worstCaseTokens(job.estimate) })),
   ];
 
   function submit(job) {
@@ -73,14 +73,14 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     return { identity, status: "queued" };
   }
 
-  function blockers(job) {
+  function blockers(job, { excludeIdentity = null } = {}) {
     const reasons = [];
     const eligibility = job.eligible();
     if (!eligibility.ok) return [`ineligible: ${eligibility.reason}`];
     if (job.notBefore > now()) reasons.push(`backing off until ${job.notBefore}`);
     const unmet = job.dependsOn.filter((id) => jobs.get(id)?.state !== "succeeded");
     if (unmet.length) reasons.push(`waiting on ${unmet.join(", ")}`);
-    const held = holding();
+    const held = holding().filter((item) => item.identity !== excludeIdentity);
     const writerSlots = Math.max(0, limits.executorSlots - (limits.reviewReservedSlots ?? 0));
     if (held.length >= limits.executorSlots) reasons.push("no executor slot");
     else if (job.role !== "review" && held.filter((item) => item.role !== "review").length >= writerSlots) reasons.push("remaining slots are reserved for review");
@@ -88,11 +88,12 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     const model = limits.models?.[job.modelId];
     if (!model) reasons.push(`no observed capacity for ${job.modelId}`);
     else {
-      const window = recent(job.modelId);
+      const window = recent(job.modelId, excludeIdentity);
       if (window.length + 1 > model.rpm) reasons.push(`${job.modelId} request rate at ${model.rpm}/min`);
       if (window.reduce((sum, start) => sum + start.tokens, 0) + worstCaseTokens(job.estimate) > model.tpm) reasons.push(`${job.modelId} token rate at ${model.tpm}/min`);
     }
-    if (creditsSpent + creditsHeld + job.estimate.credits > limits.globalCredits) reasons.push("global spend reservation exhausted");
+    const excludedCredits = excludeIdentity === job.identity ? job.heldCredits : 0;
+    if (creditsSpent + creditsHeld - excludedCredits + job.estimate.credits > limits.globalCredits) reasons.push("global spend reservation exhausted");
     return reasons;
   }
 
@@ -114,7 +115,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
       job.state = "reserved";
       job.heldCredits = job.estimate.credits;
       creditsHeld += job.heldCredits;
-      return { job: { identity: job.identity, role: job.role, modelId: job.modelId, goal: job.goal, attempt: job.attempts, estimate: { ...job.estimate } } };
+      return { job: { identity: job.identity, role: job.role, modelId: job.modelId, goal: job.goal, attempt: job.attempts + 1, estimate: { ...job.estimate } } };
     }
     return { job: null, waiting };
   }
@@ -132,6 +133,11 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
       unreserve(identity, "closed before launch");
       return { launched: false, reason: "closed: no new launch" };
     }
+    const liveBlockers = blockers(job, { excludeIdentity: identity });
+    if (liveBlockers.length) {
+      unreserve(identity, `capacity changed before launch: ${liveBlockers.join("; ")}`);
+      return { launched: false, reason: `capacity changed before launch: ${liveBlockers.join("; ")}` };
+    }
     job.state = "running";
     job.attempts += 1;
     job.startedAt = now();
@@ -147,14 +153,21 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     job.heldCredits = 0;
     job.state = "queued";
     job.lastDenial = reason ?? null;
+    job.notBefore = Math.max(job.notBefore, now() + Math.max(0, backoff.baseMs));
     return { state: job.state };
+  }
+
+  function settledCredits(usage, fallback) {
+    const credits = usage?.credits ?? fallback;
+    if (!Number.isFinite(credits) || credits < 0) throw new Error("settled credits must be finite and non-negative");
+    return credits;
   }
 
   // outcome: success | failure | overloaded (429/5xx backpressure) | uncertain (lost response).
   function complete(identity, { outcome, usage = null }) {
     const job = get(identity, "running");
     if (!["success", "failure", "overloaded", "uncertain"].includes(outcome)) throw new Error(`unknown outcome ${outcome}`);
-    const spent = usage?.credits ?? job.heldCredits;
+    const spent = outcome === "uncertain" ? null : settledCredits(usage, job.heldCredits);
     const record = { identity, outcome, role: job.role, queueDelayMs: job.queueDelayMs, tokens: usage?.tokens ?? null, at: now() };
     finished.push(record);
     if (outcome === "uncertain") {
@@ -185,7 +198,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     const job = get(identity, "uncertain");
     if (!["completed", "completed-failed", "not-run", "unknown"].includes(observed)) throw new Error(`unknown reconciliation ${observed}`);
     if (observed === "unknown") return { state: job.state };
-    const spent = observed === "not-run" ? 0 : (usage?.credits ?? job.heldCredits);
+    const spent = observed === "not-run" ? 0 : settledCredits(usage, job.heldCredits);
     creditsHeld -= job.heldCredits;
     creditsSpent += spent;
     job.spentCredits = (job.spentCredits ?? 0) + spent;

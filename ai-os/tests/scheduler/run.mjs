@@ -204,7 +204,48 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   assert.deepEqual(scheduler.unreserve(reserved.identity, "envelope expired"), { state: "queued" });
   assert.equal(scheduler.metrics().creditsHeld, 0);
   assert.equal(scheduler.job(identity).attempts, 0, "no attempt was counted");
+  clock += 2_000;
   assert.ok(start(scheduler).job, "the rate window was not consumed by the denied reservation");
+  assert.equal(scheduler.job(identity).attempts, 1);
+
+  // A denied high-priority reservation backs off so a lower-priority job can use
+  // a permit that would succeed instead of being starved by repeated denials.
+  const starvation = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now });
+  const high = starvation.submit(writer("denied-high", { priority: 10 }));
+  const low = starvation.submit(writer("allowed-low", { priority: 0 }));
+  assert.equal(starvation.next().job.identity, high.identity);
+  starvation.unreserve(high.identity, "permit denied");
+  assert.equal(starvation.next().job.identity, low.identity);
+  assert.equal(starvation.launch(low.identity).attempt, 1);
+
+  // Capacity can shrink after dequeue but before the dispatcher permit arrives.
+  const reduced = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0, globalCredits: 1 }, now });
+  const reducedJob = reduced.submit(writer("capacity-reduced"));
+  const reservedAfterChange = reduced.next().job;
+  reduced.setCapacity({ executorSlots: 0, globalCredits: 0, models: { "glm-5.3": { rpm: 0, tpm: 0 } } });
+  assert.match(reduced.launch(reservedAfterChange.identity).reason, /capacity changed before launch/);
+  assert.equal(reduced.job(reducedJob.identity).state, "queued");
+
+  // Invalid settled usage cannot alter held or spent credits.
+  const invalidUsage = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now });
+  const invalidJob = invalidUsage.submit(writer("invalid-usage"));
+  const invalidReservation = invalidUsage.next().job;
+  assert.equal(invalidReservation.attempt, 1);
+  invalidUsage.launch(invalidReservation.identity);
+  assert.throws(() => invalidUsage.complete(invalidJob.identity, { outcome: "success", usage: { credits: -1 } }), /settled credits/);
+  assert.equal(invalidUsage.job(invalidJob.identity).state, "running");
+  assert.equal(invalidUsage.metrics().creditsSpent, 0);
+  assert.equal(invalidUsage.metrics().creditsHeld, 1);
+  invalidUsage.complete(invalidJob.identity, { outcome: "success", usage: { credits: 0.5 } });
+  const invalidReconcile = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now });
+  const uncertainJob = invalidReconcile.submit(writer("invalid-reconcile"));
+  const uncertainReservation = invalidReconcile.next().job;
+  invalidReconcile.launch(uncertainReservation.identity);
+  invalidReconcile.complete(uncertainJob.identity, { outcome: "uncertain" });
+  assert.throws(() => invalidReconcile.reconcile(uncertainJob.identity, { observed: "completed", usage: { credits: Number.NaN } }), /settled credits/);
+  assert.equal(invalidReconcile.job(uncertainJob.identity).state, "uncertain");
+  assert.equal(invalidReconcile.metrics().creditsSpent, 0);
+  invalidReconcile.reconcile(uncertainJob.identity, { observed: "completed", usage: { credits: 0.25 } });
   // A reservation cannot be launched after close.
   const closing = createScheduler({ capacity: capacity(), now });
   closing.submit(writer("late-launch"));
