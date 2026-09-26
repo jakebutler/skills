@@ -6,7 +6,7 @@
   "description": "AI OS runtime: coordination policy, adapters, dispatch and shared-state client. Engineering tooling, never a product dependency.",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "bin": {
     "ai-os": "bin/ai-os.mjs"

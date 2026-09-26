@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import * as core from "../../packages/backend/convex/lib/core.js";
+import { OfflineRefusal, openLocalCache, OUTBOX_OPERATIONS, reconstructResume, renderTaskView, verifyTaskView } from "../../packages/runtime/src/index.mjs";
+import { createMemoryDb } from "../fixtures/memory-db.mjs";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-continuity-"));
+const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
+const failure = (code) => Object.assign(new Error(code), { code });
+
+try {
+  // --- Outbox: ownership never queues; replay is ordered, once, and conflict-aware.
+  {
+    const cache = openLocalCache(path.join(dir, "outbox.db"));
+    assert.deepEqual([...OUTBOX_OPERATIONS], ["finalizeAttempt", "captureLesson"]);
+    // An outage cannot produce a locally self-authorized worker: claims and entries refuse.
+    for (const operation of ["createTask", "assignTask", "claimTask", "markEntered", "reopenForRepair", "recordReview", "recordArtifact"]) {
+      assert.throws(() => cache.enqueue(operation, { idempotencyKey: `k-${operation}` }), (error) => error instanceof OfflineRefusal && error.code === "requires-online", operation);
+    }
+    assert.throws(() => cache.enqueue("finalizeAttempt", { attemptId: "a" }), /idempotency key/);
+    assert.deepEqual(cache.enqueue("finalizeAttempt", { attemptId: "a1", idempotencyKey: "f1" }), { queued: true, seq: 1 });
+    assert.deepEqual(cache.enqueue("finalizeAttempt", { attemptId: "a1", idempotencyKey: "f1" }), { queued: false, seq: 1 });
+    assert.throws(() => cache.enqueue("finalizeAttempt", { attemptId: "other", idempotencyKey: "f1" }), /different content/);
+    cache.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" });
+    cache.enqueue("captureLesson", { identity: "lesson-y", idempotencyKey: "l2" });
+
+    const calls = [];
+    let mode = "down";
+    const client = {
+      finalizeAttempt: async (args) => {
+        calls.push(args.idempotencyKey);
+        if (mode === "down") throw failure("unavailable");
+        return { accepted: true };
+      },
+      captureLesson: async (args) => {
+        calls.push(args.idempotencyKey);
+        if (args.identity === "lesson-x" && mode === "conflict") throw failure("stale-revision");
+        return { lessonId: args.identity };
+      },
+    };
+    // Still down: nothing is accepted and nothing later is replayed ahead of the first item.
+    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 3 });
+    assert.deepEqual(calls, ["f1"]);
+    // A conflict stops replay and exposes it; later items wait.
+    mode = "conflict";
+    const conflicted = await cache.replay(client);
+    assert.equal(conflicted.accepted, 1);
+    assert.deepEqual(conflicted.conflicts, [{ seq: 2, operation: "captureLesson", code: "stale-revision" }]);
+    assert.equal(conflicted.pending, 1);
+    // Unresolved conflicts keep blocking replay.
+    const before = calls.length;
+    assert.equal((await cache.replay(client)).conflicts.length, 1);
+    assert.equal(calls.length, before, "nothing is sent while a conflict is open");
+    assert.throws(() => cache.resolveConflict(1, "drop"), /not in conflict/);
+    assert.throws(() => cache.resolveConflict(2, "ignore"), /drop or retry/);
+    cache.resolveConflict(2, "drop");
+    assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(cache.outbox().map((item) => item.state), ["accepted", "dropped", "accepted"]);
+    // Accepted items are never replayed again.
+    const settled = calls.length;
+    await cache.replay(client);
+    assert.equal(calls.length, settled);
+    cache.close();
+  }
+
+  // --- Outbox over the real service core: a lost response replays to exactly one
+  // finalization, and a fenced finalization is kept as quarantine, not applied.
+  {
+    const { mutate, dump } = createMemoryDb();
+    const scope = { projectId: "lab-demo", lab: null, audience: "participant" };
+    const coordinator = { subject: "coord@machine-1" };
+    const worker = { subject: "worker@machine-1" };
+    let now = 1_000_000;
+    await mutate((tx) => core.grantScope(tx, { subject: coordinator.subject, scope, roles: ["coordinator"], now }));
+    await mutate((tx) => core.grantScope(tx, { subject: worker.subject, scope, roles: ["worker"], now }));
+    const claimed = async (key) => {
+      const { taskId } = await mutate((tx) => core.createTask(tx, coordinator, { scope, title: key, idempotencyKey: `create-${key}`, now }));
+      const assigned = await mutate((tx) => core.assignTask(tx, coordinator, { taskId, subject: worker.subject, sessionId: "s1", now }));
+      const claim = await mutate((tx) => core.claimTask(tx, worker, { taskId, expectedRevision: assigned.revision, sessionId: "s1", leaseMs: 60_000, idempotencyKey: `claim-${key}`, now }));
+      return { taskId, claim };
+    };
+    const { taskId, claim } = await claimed("lost-response");
+    let loseResponse = true;
+    const client = {
+      finalizeAttempt: async (args) => {
+        const result = await mutate((tx) => core.finalizeAttempt(tx, worker, { ...args, now }));
+        if (loseResponse) {
+          loseResponse = false;
+          throw failure("outcome-unknown");
+        }
+        return result;
+      },
+    };
+    const cache = openLocalCache(path.join(dir, "real.db"));
+    cache.enqueue("finalizeAttempt", { attemptId: claim.attemptId, generation: claim.generation, outcome: "succeeded", result: { status: "ok" }, idempotencyKey: "fin-1" });
+    assert.equal((await cache.replay(client)).pending, 1, "an unknown outcome stays pending");
+    assert.equal((await cache.replay(client)).accepted, 1);
+    const finalizations = dump().events.filter((event) => event.taskId === taskId && event.kind === "finalized");
+    assert.equal(finalizations.length, 1, "the replayed write was applied once");
+
+    // A finalization replayed after its lease expired is quarantined by the service.
+    const late = await claimed("late");
+    cache.enqueue("finalizeAttempt", { attemptId: late.claim.attemptId, generation: late.claim.generation, outcome: "succeeded", result: { status: "ok" }, idempotencyKey: "fin-late" });
+    now += 10 * 60_000;
+    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 1, conflicts: [], pending: 0 });
+    assert.equal((await mutate((tx) => core.getTask(tx, coordinator, late.taskId))).state === "succeeded", false);
+    cache.close();
+  }
+
+  // --- Read cache: scoped, labelled stale offline, purged on revocation, rebuildable.
+  {
+    const file = path.join(dir, "reads.db");
+    let cache = openLocalCache(file);
+    const fresh = await cache.read("task:1", "scope-a", async () => ({ title: "A" }), { now: 10, sourceDigest: "d1" });
+    assert.deepEqual(fresh, { value: { title: "A" }, stale: false });
+    const offline = await cache.read("task:1", "scope-a", async () => { throw failure("unavailable"); }, { now: 20 });
+    assert.deepEqual(offline, { value: { title: "A" }, stale: true, fetchedAt: 10, sourceDigest: "d1" });
+    assert.deepEqual(await cache.read("task:1", "scope-a", null, { online: false }), offline);
+    // Another scope never sees scope-a's cached value.
+    assert.deepEqual(await cache.read("task:1", "scope-b", null, { online: false }), { value: null, stale: true, missing: true });
+    // Other failures are not masked by the cache.
+    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("invalid-request"); }), /invalid-request/);
+    // Revocation: a forbidden answer purges everything cached for that scope.
+    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("forbidden"); }), /forbidden/);
+    assert.equal((await cache.read("task:1", "scope-a", null, { online: false })).missing, true);
+    await cache.read("task:2", "scope-a", async () => 2);
+    cache.purgeScope("scope-a");
+    assert.equal((await cache.read("task:2", "scope-a", null, { online: false })).missing, true);
+    // Cache loss: the file is disposable and rebuilds from the service.
+    cache.close();
+    fs.rmSync(file);
+    cache = openLocalCache(file);
+    assert.equal((await cache.read("task:1", "scope-a", null, { online: false })).missing, true);
+    assert.deepEqual(await cache.read("task:1", "scope-a", async () => ({ title: "A" })), { value: { title: "A" }, stale: false });
+    cache.close();
+  }
+
+  // --- Resume from shared records and Git, with drift, missing artifacts and revoked memory.
+  {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "user.email", "t@example.invalid");
+    git("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "a.txt"), "1\n");
+    git("add", ".");
+    git("commit", "-qm", "one");
+    const first = git("rev-parse", "HEAD");
+
+    const { mutate } = createMemoryDb();
+    const scope = { projectId: "lab-demo", lab: null, audience: "participant" };
+    const coordinator = { subject: "coord@machine-1" };
+    const worker = { subject: "worker@machine-1" };
+    const now = 2_000_000;
+    await mutate((tx) => core.grantScope(tx, { subject: coordinator.subject, scope, roles: ["coordinator"], now }));
+    await mutate((tx) => core.grantScope(tx, { subject: worker.subject, scope, roles: ["worker"], now }));
+    const { taskId } = await mutate((tx) => core.createTask(tx, coordinator, { scope, title: "Add slugify", acceptance: ["tests pass"], sourceIdentity: { baseCommit: first }, idempotencyKey: "create-resume", now }));
+    const assigned = await mutate((tx) => core.assignTask(tx, coordinator, { taskId, subject: worker.subject, sessionId: "s1", now }));
+    await mutate((tx) => core.claimTask(tx, worker, { taskId, expectedRevision: assigned.revision, sessionId: "s1", leaseMs: 60_000, idempotencyKey: "claim-resume", now }));
+    await mutate((tx) => core.reserve(tx, coordinator, { taskId, kind: "budget", value: { credits: 1.5 }, now }));
+    await mutate((tx) => core.recordDecision(tx, coordinator, { taskId, decision: "use-static-site", rationale: "LP-01 deviation", now }));
+    const checkpoint = (head) =>
+      JSON.stringify({
+        authorFamilies: ["openai", "zai-glm"],
+        reservedReviewerFamily: "moonshot-kimi",
+        reservations: [{ kind: "reviewer-family", value: "moonshot-kimi" }, { kind: "budget", value: { credits: 9 } }],
+        source: { baseCommit: first, headCommit: head },
+        checks: [{ command: "npm test", exitCode: 0 }],
+        usage: { calls: 2 },
+        uncertainEffects: [{ id: "permit-3", role: "review" }],
+        lessons: [{ identity: "lesson-slugs", version: 1 }, { identity: "lesson-gone", version: 2 }],
+        blockers: [],
+        nextAction: "review candidate c1",
+      });
+    const record = (inline, at) => mutate((tx) => core.recordArtifact(tx, coordinator, { taskId, kind: "checkpoint", sha256: sha(inline), bytes: Buffer.byteLength(inline), inline, now: at }));
+    await record(checkpoint("0".repeat(40)), now);
+    await record(checkpoint(first), now + 1);
+    await mutate((tx) => core.recordArtifact(tx, coordinator, { taskId, kind: "patch", sha256: sha("p"), bytes: 1, uri: "artifact://patch-c1", now }));
+    const bundle = await mutate((tx) => core.exportTask(tx, coordinator, taskId));
+    const currentLessons = [{ identity: "lesson-slugs", version: 1 }];
+
+    // Same head, all artifacts present: the latest checkpoint wins and nothing drifts.
+    const clean = reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => true, currentLessons: [...currentLessons, { identity: "lesson-gone", version: 2 }] });
+    assert.equal(clean.sourceDrift, false);
+    assert.deepEqual(clean.blockers, []);
+    assert.deepEqual(clean.authorFamilies, ["openai", "zai-glm"]);
+    assert.equal(clean.reservedReviewerFamily, "moonshot-kimi");
+    assert.deepEqual(clean.reservations, [{ kind: "budget", value: { credits: 1.5 } }, { kind: "reviewer-family", value: "moonshot-kimi" }], "shared reservations win");
+    assert.deepEqual(clean.uncertainEffects, [{ id: "permit-3", role: "review" }]);
+    assert.deepEqual(clean.decisions.map((item) => item.decision), ["use-static-site"]);
+    assert.equal(clean.nextAction, "review candidate c1");
+    assert.equal(clean.autoDispatch, false);
+    assert.equal(clean.attempts.length, 1);
+
+    // The checkout moved on; the patch artifact is gone; a relied-on lesson was revoked.
+    fs.writeFileSync(path.join(repo, "a.txt"), "2\n");
+    git("commit", "-qam", "two");
+    const drifted = reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => false, currentLessons });
+    assert.equal(drifted.sourceDrift, true);
+    assert.deepEqual(drifted.missingArtifacts, [{ kind: "patch", uri: "artifact://patch-c1", sha256: sha("p") }]);
+    assert.ok(drifted.blockers.includes("lesson lesson-gone v2 is no longer current"));
+    assert.ok(drifted.blockers.includes("artifact patch artifact://patch-c1 is missing"));
+
+    // A checkpoint head this checkout never had is surfaced.
+    const foreign = { ...bundle, records: { ...bundle.records, artifacts: bundle.records.artifacts.filter((item) => item.kind !== "checkpoint" || JSON.parse(item.inline).source.headCommit !== first) } };
+    assert.match(reconstructResume({ bundle: foreign, repoRoot: repo }).blockers.join(), /is missing from this checkout/);
+
+    // Views regenerate deterministically and carry no authority when edited.
+    const view = renderTaskView(clean);
+    assert.equal(renderTaskView(reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => true, currentLessons: [...currentLessons, { identity: "lesson-gone", version: 2 }] })).replace(/- State: .*/, ""), view.replace(/- State: .*/, ""));
+    assert.deepEqual(verifyTaskView(view), { generated: true, tampered: false });
+    assert.deepEqual(verifyTaskView(view.replace("- State: ", "- State: succeeded ")), { generated: true, tampered: true });
+    assert.deepEqual(verifyTaskView("# hand-written status\n"), { generated: false, tampered: true });
+    assert.equal(renderTaskView(clean), view, "same records, same bytes");
+  }
+  console.log("continuity fixtures passed (local cache/outbox, resume, derived views; not a two-machine run)");
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
