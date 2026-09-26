@@ -48,6 +48,7 @@ try {
   assert.equal(evaluate(task, null, { root }).status, "rejected");
   assert.match(evaluate(task, { ...submission, headTree: "0".repeat(40) }, { root }).problems[0], /does not match the submitted tree/);
   assert.match(evaluate(task, { ...submission, taskId: "other" }, { root }).problems[0], /different task/);
+  assert.match(evaluate(task, { ...submission, taskDigest: "sha256:old-version" }, { root }).problems[0], /different task, version/);
   assert.match(evaluate(task, { ...submission, patch: `${submission.patch}\n` }, { root }).problems[0], /hash/);
   const otherScaffold = { ...submission, baseTree: "1".repeat(40) };
   assert.match(evaluate(task, otherScaffold, { root }).problems[0], /pristine scaffold/);
@@ -60,6 +61,9 @@ try {
   const configCheater = prepareCandidate(task, { root });
   fs.writeFileSync(path.join(configCheater.dir, "package.json"), '{ "type": "module", "scripts": {} }\n');
   assert.match(evaluate(task, exportSubmission(configCheater), { root }).problems[0], /evaluator-owned paths: package.json/);
+  const renamer = prepareCandidate(task, { root });
+  fs.renameSync(path.join(renamer.dir, "package.json"), path.join(renamer.dir, "package-backup.json"));
+  assert.match(evaluate(task, exportSubmission(renamer), { root }).problems[0], /evaluator-owned paths: .*package\.json/, "renaming a protected file is caught");
 
   // Zero collected tests and timeouts are not successful verification.
   const variant = (mutate) => {
@@ -86,12 +90,33 @@ try {
     manifest.checks[0].minTests = 0;
     fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
   }), /minTests >= 1/);
+  assert.throws(() => variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    manifest.checks[0].timeoutMs = 0;
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  }), /positive finite timeout/);
+  // Changing the evaluator tests changes the task contract: old submissions are stale.
+  const retested = variant((dir) => fs.appendFileSync(path.join(dir, "tests/slugify.test.mjs"), "// v2\n"));
+  assert.notEqual(retested.identity.taskDigest, task.identity.taskDigest);
+  // The task-wide wall clock caps the sum of checks.
+  const twoSlow = variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    const slowCheck = { name: "slow", command: ["node", "-e", "setTimeout(() => {}, 400)"], timeoutMs: 1_000, minTests: 1, countPattern: "never" };
+    manifest.checks = [slowCheck, { ...slowCheck, name: "slow-2" }];
+    manifest.limits.wallMs = 500;
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  });
+  const walled = evaluate(twoSlow, submissionFromOverlay(twoSlow, path.join(twoSlow.dir, "solution"), { root }), { root });
+  assert.equal(walled.status, "failed");
+  assert.ok(walled.checks[1].timedOut, "the second check only gets the remaining wall-clock time");
 
   // Evaluators leave no directories behind; trials get distinct memory namespaces.
   assert.ok(!fs.readdirSync(root).some((name) => name.includes("-evaluator-")), "evaluator workspaces are cleaned up");
   assert.notEqual(labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1" }).scopeKey, labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t2" }).scopeKey);
   assert.notEqual(labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1" }).scopeKey, labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1", audience: "evaluator" }).scopeKey);
   assert.deepEqual(candidate.namespace.scope.lab, { campaign: "dev", arm: "A", trial: "t1" });
+  const smuggled = prepareCandidate(task, { root, trial: { campaign: "dev", arm: "A", trial: "t1", projectId: "other", audience: "evaluator" } });
+  assert.deepEqual([smuggled.namespace.scope.projectId, smuggled.namespace.scope.audience], ["demo-slugify", "participant"]);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

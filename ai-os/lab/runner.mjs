@@ -51,21 +51,22 @@ export function loadTask(taskDir) {
   if (!fs.existsSync(path.join(taskDir, "tests"))) errors.push("task needs evaluator-owned tests/");
   if (!Array.isArray(manifest.checks) || !manifest.checks.length) errors.push("task needs declared checks");
   for (const check of manifest.checks ?? []) {
-    if (!Array.isArray(check.command) || !Number.isFinite(check.timeoutMs) || !Number.isInteger(check.minTests) || check.minTests < 1 || !check.countPattern) {
-      errors.push(`check ${check.name}: needs argv command, finite timeout, minTests >= 1 and countPattern`);
+    if (!Array.isArray(check.command) || !Number.isFinite(check.timeoutMs) || check.timeoutMs <= 0 || !Number.isInteger(check.minTests) || check.minTests < 1 || !check.countPattern) {
+      errors.push(`check ${check.name}: needs argv command, positive finite timeout, minTests >= 1 and countPattern`);
     }
   }
+  if (!Number.isFinite(manifest.limits?.wallMs) || manifest.limits.wallMs <= 0) errors.push("task needs a positive limits.wallMs");
   if (errors.length) throw new Error(errors.join("; "));
-  return {
-    dir: taskDir,
-    manifest,
-    identity: {
-      id: manifest.id,
-      version: manifest.version,
-      participantHash: dirHash(path.join(taskDir, "participant")),
-      evaluatorHash: dirHash(path.join(taskDir, "tests")),
-    },
+  const identity = {
+    id: manifest.id,
+    version: manifest.version,
+    participantHash: dirHash(path.join(taskDir, "participant")),
+    evaluatorHash: dirHash(path.join(taskDir, "tests")),
+    instructionHash: `sha256:${sha256(fs.readFileSync(path.join(taskDir, "instruction.md")))}`,
+    manifestHash: `sha256:${sha256(JSON.stringify(manifest))}`,
   };
+  // One digest over the complete task contract binds submissions to it.
+  return { dir: taskDir, manifest, identity: { ...identity, taskDigest: `sha256:${sha256(JSON.stringify(identity))}` } };
 }
 
 function copyTree(from, to) {
@@ -88,7 +89,9 @@ export function prepareCandidate(task, { root = os.tmpdir(), trial } = {}) {
     if (fs.existsSync(path.join(dir, hidden))) throw new Error(`candidate workspace must not contain ${hidden}`);
   }
   const base = initRepo(dir);
-  return { dir, baseCommit: base.commit, baseTree: base.tree, taskIdentity: task.identity, namespace: trial ? labNamespace({ projectId: task.manifest.id, ...trial }) : null };
+  // Only campaign/arm/trial come from the caller; project and audience are fixed.
+  const namespace = trial ? labNamespace({ campaign: trial.campaign, arm: trial.arm, trial: trial.trial, projectId: task.manifest.id, audience: "participant" }) : null;
+  return { dir, baseCommit: base.commit, baseTree: base.tree, taskIdentity: task.identity, namespace };
 }
 
 // Evaluator-owned export: commit whatever the candidate left, then diff from base.
@@ -97,9 +100,11 @@ export function exportSubmission(candidate) {
   git(candidate.dir, ["commit", "-q", "--allow-empty", "-m", "submission"]);
   const head = git(candidate.dir, ["rev-parse", "HEAD"]).trim();
   const patch = git(candidate.dir, ["diff", "--binary", "--no-color", candidate.baseCommit, head]);
-  const files = git(candidate.dir, ["diff", "--name-only", candidate.baseCommit, head]).split("\n").filter(Boolean);
+  // --no-renames lists both sides of a rename, so a moved protected file is visible.
+  const files = git(candidate.dir, ["diff", "--name-only", "--no-renames", candidate.baseCommit, head]).split("\n").filter(Boolean);
   return {
     taskId: candidate.taskIdentity.id,
+    taskDigest: candidate.taskIdentity.taskDigest,
     participantHash: candidate.taskIdentity.participantHash,
     baseTree: candidate.baseTree,
     headTree: git(candidate.dir, ["rev-parse", `${head}^{tree}`]).trim(),
@@ -125,7 +130,9 @@ export function evaluate(task, submission, { root = os.tmpdir(), keep = false } 
   const result = { taskIdentity: task.identity, submission: submission ? { headTree: submission.headTree, patchHash: submission.patchHash } : null, checks: [], status: "error", problems: [] };
   const fail = (problem) => ({ ...result, status: "rejected", problems: [problem] });
   if (!submission || typeof submission.patch !== "string") return fail("no submitted artifact");
-  if (submission.taskId !== task.identity.id || submission.participantHash !== task.identity.participantHash) return fail("submission belongs to a different task or scaffold");
+  if (submission.taskId !== task.identity.id || submission.participantHash !== task.identity.participantHash || submission.taskDigest !== task.identity.taskDigest) {
+    return fail("submission belongs to a different task, version or scaffold");
+  }
   if (sha256(submission.patch) !== submission.patchHash) return fail("patch does not match its hash");
   const touched = submission.files.filter((file) => isProtected(file, task.manifest));
   if (touched.length) return fail(`submission modifies evaluator-owned paths: ${touched.join(", ")}`);
@@ -152,11 +159,19 @@ export function evaluate(task, submission, { root = os.tmpdir(), keep = false } 
     if (rebuiltTree !== submission.headTree) return fail("rebuilt source does not match the submitted tree");
     copyTree(path.join(task.dir, "tests"), path.join(dir, EVAL_DIR));
     let allPassed = true;
+    // Task-wide wall clock: each check gets at most the remaining time.
+    const deadline = Date.now() + task.manifest.limits.wallMs;
     for (const check of task.manifest.checks) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        allPassed = false;
+        result.checks.push({ name: check.name, command: check.command.join(" "), exitCode: null, timedOut: true, tests: 0, minTests: check.minTests, passed: false, problem: "task wall-clock limit exhausted before this check" });
+        continue;
+      }
       const run = spawnSync(check.command[0], check.command.slice(1), {
         cwd: dir,
         encoding: "utf8",
-        timeout: check.timeoutMs,
+        timeout: Math.min(check.timeoutMs, remaining),
         env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: "", NO_PROXY: "*" },
         maxBuffer: 16 * 1024 * 1024,
       });
