@@ -66,7 +66,7 @@ const server = await startFakeDoServer({
   },
 });
 
-async function setup({ withOrientation = false, scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
+async function setup({ withOrientation = false, loopRoot = null, scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
   reviewState.calls = 0;
   const coordinatorIdentity = observeIdentity({ host: coordinatorHost, sessionId: "codex-session-1", observedModel: coordinatorHost === "codex" ? "gpt-6-sol" : "glm-5.3", provider: coordinatorHost === "codex" ? "openai" : "digitalocean", evidenceSource: "host-session-header" });
   const provenance = createProvenance("lab-task-1");
@@ -105,7 +105,7 @@ async function setup({ withOrientation = false, scenario = "implement", reviewer
       reviewers,
       transport,
       guidance: ["tdd"],
-      root,
+      root: loopRoot ?? root,
       orientation: withOrientation
         ? {
             reader: createReader({ repoRoot: source, project: "lab-demo", trial: scope.lab.trial, transport, model: "loop-orient", authorize: () => ({ ok: true }) }),
@@ -252,6 +252,18 @@ try {
     const report = await run();
     assert.equal(report.status, "blocked");
     assert.deepEqual(report.checkpoint.checks.map((check) => check.exitCode), [-1]);
+  }
+
+  // Blocked before any workspace exists, with a root that does not exist yet and
+  // failing shared storage: local recovery evidence is still written.
+  {
+    const missingRoot = path.join(root, "not-created-yet", "deeper");
+    const { run } = await setup({ withOrientation: true, limits: { ...TEST_ENVELOPE_LIMITS, credits: 0.1 }, loopRoot: missingRoot, stateOverrides: { recordArtifact: async () => { throw new Error("service unavailable"); } } });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers[0], /read dispatch denied \(limit\)/);
+    assert.ok(report.localCheckpoint.startsWith(missingRoot));
+    assert.ok(fs.existsSync(report.localCheckpoint));
   }
 
   // Checkpoint storage failure keeps local recovery evidence and blocks readiness.

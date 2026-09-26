@@ -288,9 +288,12 @@ export async function persistCheckpoint(checkpoint, { store, localDir }) {
     const receipt = await store(checkpoint);
     return { stored: true, receipt };
   } catch (error) {
-    // Recovery evidence can name tasks, commands and blockers: owner-only access.
+    // Recovery evidence can name tasks, commands and blockers: owner-only access, in a
+    // fresh private directory even when the given directory is shared.
     fs.mkdirSync(localDir, { recursive: true, mode: 0o700 });
-    const file = path.join(localDir, `checkpoint-${checkpoint.taskId}-${Date.now()}.json`);
+    const privateDir = fs.mkdtempSync(path.join(localDir, "recovery-"));
+    fs.chmodSync(privateDir, 0o700);
+    const file = path.join(privateDir, `checkpoint-${checkpoint.taskId}-${Date.now()}.json`);
     fs.writeFileSync(file, `${JSON.stringify(checkpoint, null, 2)}\n`, { mode: 0o600 });
     return { stored: false, localRecovery: file, blocker: `shared checkpoint storage unavailable: ${error.message}` };
   }

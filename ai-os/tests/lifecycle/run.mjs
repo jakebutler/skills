@@ -234,7 +234,9 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-lifecycle-"));
 try {
   const stored = await persistCheckpoint(checkpoint, { store: async () => "receipt-1", localDir: temp });
   assert.deepEqual(stored, { stored: true, receipt: "receipt-1" });
+  fs.chmodSync(temp, 0o777);
   const failed = await persistCheckpoint(checkpoint, { store: async () => { throw new Error("convex unreachable"); }, localDir: temp });
+  assert.equal(fs.statSync(path.dirname(failed.localRecovery)).mode & 0o077, 0, "a private directory even inside a shared one");
   assert.equal(failed.stored, false);
   assert.match(failed.blocker, /storage unavailable/);
   assert.deepEqual(JSON.parse(fs.readFileSync(failed.localRecovery, "utf8")), checkpoint);
