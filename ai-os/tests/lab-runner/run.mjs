@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  EVAL_DIR,
+  evaluate,
+  exportSubmission,
+  labNamespace,
+  loadTask,
+  prepareCandidate,
+  submissionFromOverlay,
+} from "../../lab/runner.mjs";
+
+const workspace = path.resolve(import.meta.dirname, "../..");
+const taskDir = path.join(workspace, "lab/tasks/demo-slugify");
+const task = loadTask(taskDir);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-lab-runner-"));
+
+try {
+  assert.equal(task.identity.id, "demo-slugify");
+  assert.match(task.identity.evaluatorHash, /^sha256:/);
+
+  // The candidate sees the brief and scaffold only.
+  const candidate = prepareCandidate(task, { root, trial: { campaign: "dev", arm: "A", trial: "t1" } });
+  assert.ok(fs.existsSync(path.join(candidate.dir, "INSTRUCTION.md")));
+  for (const hidden of ["tests", "solution", "broken", EVAL_DIR, "task.json", "ai-os-implementation"]) {
+    assert.ok(!fs.existsSync(path.join(candidate.dir, hidden)), `${hidden} is not visible to the candidate`);
+  }
+  assert.ok(!fs.readFileSync(path.join(candidate.dir, "src/slugify.mjs"), "utf8").includes("toLowerCase"), "no reference leaks into the scaffold");
+
+  // Known-correct reference passes; seeded broken reference fails; untouched scaffold fails.
+  const reference = evaluate(task, submissionFromOverlay(task, path.join(taskDir, "solution"), { root }), { root });
+  assert.equal(reference.status, "passed", JSON.stringify(reference.checks));
+  assert.equal(reference.checks[0].tests, 3);
+  const broken = evaluate(task, submissionFromOverlay(task, path.join(taskDir, "broken/strip-only"), { root }), { root });
+  assert.equal(broken.status, "failed");
+  const empty = evaluate(task, exportSubmission(prepareCandidate(task, { root })), { root });
+  assert.equal(empty.status, "failed", "a no-solution baseline does not pass");
+
+  // A real candidate edit flows through export -> clean evaluator.
+  fs.copyFileSync(path.join(taskDir, "solution/src/slugify.mjs"), path.join(candidate.dir, "src/slugify.mjs"));
+  const submission = exportSubmission(candidate);
+  assert.deepEqual(submission.files, ["src/slugify.mjs"]);
+  assert.equal(evaluate(task, submission, { root }).status, "passed");
+
+  // Wrong or missing artifacts are never graded as the candidate.
+  assert.equal(evaluate(task, null, { root }).status, "rejected");
+  assert.match(evaluate(task, { ...submission, headTree: "0".repeat(40) }, { root }).problems[0], /does not match the submitted tree/);
+  assert.match(evaluate(task, { ...submission, taskId: "other" }, { root }).problems[0], /different task/);
+  assert.match(evaluate(task, { ...submission, patch: `${submission.patch}\n` }, { root }).problems[0], /hash/);
+  const otherScaffold = { ...submission, baseTree: "1".repeat(40) };
+  assert.match(evaluate(task, otherScaffold, { root }).problems[0], /pristine scaffold/);
+
+  // The candidate cannot edit hidden tests or protected config.
+  const cheater = prepareCandidate(task, { root });
+  fs.mkdirSync(path.join(cheater.dir, EVAL_DIR), { recursive: true });
+  fs.writeFileSync(path.join(cheater.dir, EVAL_DIR, "slugify.test.mjs"), "// all tests removed\n");
+  assert.match(evaluate(task, exportSubmission(cheater), { root }).problems[0], /evaluator-owned paths/);
+  const configCheater = prepareCandidate(task, { root });
+  fs.writeFileSync(path.join(configCheater.dir, "package.json"), '{ "type": "module", "scripts": {} }\n');
+  assert.match(evaluate(task, exportSubmission(configCheater), { root }).problems[0], /evaluator-owned paths: package.json/);
+
+  // Zero collected tests and timeouts are not successful verification.
+  const variant = (mutate) => {
+    const dir = fs.mkdtempSync(path.join(root, "task-variant-"));
+    fs.cpSync(taskDir, dir, { recursive: true });
+    mutate(dir);
+    return loadTask(dir);
+  };
+  const noTests = variant((dir) => fs.writeFileSync(path.join(dir, "tests/slugify.test.mjs"), "// nothing here\n"));
+  const zero = evaluate(noTests, submissionFromOverlay(noTests, path.join(noTests.dir, "solution"), { root }), { root });
+  assert.equal(zero.status, "failed");
+  assert.match(zero.checks[0].problem, /collected [01] tests; 3 required/, "an empty test file (counted as one by node) cannot meet minTests");
+  const slow = variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    manifest.checks[0].command = ["node", "-e", "setTimeout(() => {}, 5000)"];
+    manifest.checks[0].timeoutMs = 300;
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  });
+  const timedOut = evaluate(slow, submissionFromOverlay(slow, path.join(slow.dir, "solution"), { root }), { root });
+  assert.equal(timedOut.status, "failed");
+  assert.equal(timedOut.checks[0].timedOut, true);
+  assert.throws(() => variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    manifest.checks[0].minTests = 0;
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  }), /minTests >= 1/);
+
+  // Evaluators leave no directories behind; trials get distinct memory namespaces.
+  assert.ok(!fs.readdirSync(root).some((name) => name.includes("-evaluator-")), "evaluator workspaces are cleaned up");
+  assert.notEqual(labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1" }).scopeKey, labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t2" }).scopeKey);
+  assert.notEqual(labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1" }).scopeKey, labNamespace({ projectId: "p", campaign: "c", arm: "A", trial: "t1", audience: "evaluator" }).scopeKey);
+  assert.deepEqual(candidate.namespace.scope.lab, { campaign: "dev", arm: "A", trial: "t1" });
+} finally {
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log("lab runner fixtures passed (local, network-free; Harbor/Docker adapter pending)");

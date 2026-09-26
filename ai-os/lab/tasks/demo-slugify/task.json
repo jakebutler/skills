@@ -1,0 +1,16 @@
+{
+  "id": "demo-slugify",
+  "version": "1",
+  "description": "Runner self-test task (not a qualification fixture).",
+  "protectedPaths": ["package.json"],
+  "limits": { "wallMs": 60000 },
+  "checks": [
+    {
+      "name": "unit",
+      "command": ["node", "--test", "--test-reporter=tap", ".eval/**/*.test.mjs"],
+      "timeoutMs": 30000,
+      "minTests": 3,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}
