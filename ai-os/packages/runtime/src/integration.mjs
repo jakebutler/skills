@@ -21,6 +21,7 @@ const freezeDeep = (value) => {
   }
   return value;
 };
+const canonicalFamilies = (families) => [...new Set(families)].sort();
 
 // Conservative overlap: the part of each path pattern before its first glob
 // character is compared as a prefix. A task with no paths (or "**") is ambiguous and
@@ -115,7 +116,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
         sessionId: leaseHolder.sessionId,
         observedModel: leaseHolder.observedModel,
         family: leaseHolder.family,
-        families: [...leaseHolder.families],
+        families: canonicalFamilies(leaseHolder.families),
       },
       permittedPaths: [...permittedPaths],
       base: head,
@@ -153,7 +154,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     const resolved = resolveFamily(identity.observedModel);
     const families = [...new Set(identity.families)];
     if (identity.family !== resolved.family || !families.includes(resolved.family) || families.some((family) => typeof family !== "string" || !family)) return null;
-    return { ...identity, family: resolved.family, families, lineage: families.length > 1 ? "derived" : resolved.lineage };
+    return { ...identity, family: resolved.family, families: canonicalFamilies(families), lineage: families.length > 1 ? "derived" : resolved.lineage };
   };
 
   // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
@@ -170,7 +171,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     const authorIdentity = normalizedAuthorIdentity(identity);
     if (!authorIdentity) return reject(entry, "author identity is missing or malformed");
     if (["host", "provider", "sessionId", "observedModel", "family"].some((field) => current.holder[field] !== null && authorIdentity[field] !== current.holder[field])
-      || current.holder.families.join(",") !== [...authorIdentity.families].sort().join(",")) {
+      || JSON.stringify(current.holder.families) !== JSON.stringify(canonicalFamilies(authorIdentity.families))) {
       return reject(entry, "author identity does not match the lease holder");
     }
     let collected;

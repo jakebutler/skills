@@ -15,7 +15,7 @@ const write = (dir, file, text) => {
 };
 const identity = (model, families = null, lineage = undefined) => {
   const observed = observeIdentity({ host: "opencode", sessionId: `s-${model}`, observedModel: model, provider: "digitalocean", evidenceSource: "host-session-header", lineage });
-  return families ? { ...observed, family: families[0], families } : observed;
+  return families ? { ...observed, families } : observed;
 };
 const checks = [{ command: ["node", "run-checks.mjs"], timeoutMs: 10_000 }];
 const writeChange = (lane, taskId, holder, files) => {
@@ -70,7 +70,7 @@ try {
   const derivedIdentity = identity("kimi-k3-distill", ["moonshot-kimi", "zai-glm"], { derivedFrom: ["zai-glm"] });
   const derived = writeChange(derivedLane, "D", derivedIdentity, { "docs/derived.md": "derived\n" });
   assert.match(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: identity("kimi-k3-distill", ["moonshot-kimi"], { derivedFrom: [] }) }).reason, /does not match the lease holder/);
-  assert.equal(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: derivedIdentity }).accepted, true);
+  assert.equal(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: identity("kimi-k3-distill", ["zai-glm", "moonshot-kimi"], { derivedFrom: ["zai-glm"] }) }).accepted, true);
   derivedLane.cleanup();
 
   // Two writers from the same base, each passing on its own.
