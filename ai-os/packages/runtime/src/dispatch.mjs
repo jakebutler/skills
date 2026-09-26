@@ -1,20 +1,24 @@
 import { canInvoke } from "./access.mjs";
 import { qualificationFingerprint, qualificationFor } from "./do-catalog.mjs";
-import { checkDelegatedRoute, checkWriter, currentCoordinator, relevantFamilies } from "./policy.mjs";
+import { checkDelegatedRoute, checkWriter, currentCoordinator, relevantFamilies, reviewEligibility } from "./policy.mjs";
 
 // Guarded dispatch with reserved limits and approved automatic fallback.
 // permit() is synchronous on purpose: check-and-reserve and the close fence happen
 // in one step, so concurrent callers cannot oversubscribe or slip past close().
+// enter() re-checks close and expiry, because a reservation is not a launch.
 
 export const LIMIT_KEYS = Object.freeze(["calls", "retries", "repairs", "tokens", "outputTokens", "reasoningTokens", "wallMs", "credits"]);
+// Dimensions a caller may estimate; call/retry/repair counts come from history.
+export const ESTIMATE_KEYS = Object.freeze(["tokens", "outputTokens", "reasoningTokens", "wallMs", "credits"]);
 export const FUNDING = Object.freeze(["construction-subscription", "downstream-do", "produced-app", "grader"]);
 // Classified provider failures that may move work to another preapproved route.
 export const FALLBACK_TRIGGERS = Object.freeze(["transport", "capability", "malformed", "interrupted", "quality-repair-exhausted"]);
 // Deliberately finite fixture defaults; production limits come from an approved envelope.
 export const TEST_ENVELOPE_LIMITS = Object.freeze({ calls: 10, retries: 3, repairs: 2, tokens: 200_000, outputTokens: 40_000, reasoningTokens: 40_000, wallMs: 30 * 60_000, credits: 5 });
 
-const GLOBAL_BLOCKERS = new Set(["closed", "expired", "unreconciled", "limit"]);
+const GLOBAL_BLOCKERS = new Set(["closed", "expired", "unreconciled", "limit", "wrong-task", "stale-fence"]);
 const FUNDING_FOR_PURPOSE = { participant: "downstream-do", "produced-app-runtime": "produced-app", evaluator: "grader", construction: "construction-subscription" };
+const SETTLED_STATES = new Set(["success", "failure", "settled-usage-unknown", "released", "reconciled-completed", "reconciled-not-run"]);
 
 export class DispatchDenied extends Error {
   constructor(code, reasons) {
@@ -22,6 +26,14 @@ export class DispatchDenied extends Error {
     this.code = code;
     this.reasons = reasons;
   }
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const item of Object.values(value)) deepFreeze(item);
+  }
+  return value;
 }
 
 export function validateEnvelope(envelope) {
@@ -36,58 +48,88 @@ export function validateEnvelope(envelope) {
   return errors;
 }
 
-export function createDispatcher({ policy, provenance, envelope, now = () => Date.now() }) {
-  const envelopeErrors = envelope ? validateEnvelope(envelope) : ["no approved envelope; metered dispatch is disabled"];
+function amountErrors(amounts, keys, label) {
+  const errors = [];
+  for (const [key, value] of Object.entries(amounts ?? {})) {
+    if (!keys.includes(key)) errors.push(`${label}.${key} is not an allowed dimension`);
+    else if (!Number.isFinite(value) || value < 0) errors.push(`${label}.${key} must be a finite non-negative number`);
+  }
+  return errors;
+}
+
+// `currentGeneration(taskId)` must read the task's generation from authoritative
+// shared state; the request's own copy is only compared against it.
+export function createDispatcher({ policy, provenance, envelope, currentGeneration, now = () => Date.now() }) {
+  if (typeof currentGeneration !== "function") throw new Error("dispatcher needs an authoritative currentGeneration(taskId) reader");
+  // Validate once and keep an immutable snapshot, so later caller mutation grants nothing.
+  const frozenEnvelope = envelope ? deepFreeze(structuredClone(envelope)) : null;
+  const envelopeErrors = frozenEnvelope ? validateEnvelope(frozenEnvelope) : ["no approved envelope; metered dispatch is disabled"];
   const used = Object.fromEntries(LIMIT_KEYS.map((key) => [key, 0]));
   const permits = new Map();
   let closed = false;
   let sequence = 0;
 
-  const remaining = () => Object.fromEntries(LIMIT_KEYS.map((key) => [key, (envelope?.limits?.[key] ?? 0) - used[key]]));
-
-  function charge(amounts, sign = 1) {
+  const remaining = () => Object.fromEntries(LIMIT_KEYS.map((key) => [key, (frozenEnvelope?.limits?.[key] ?? 0) - used[key]]));
+  const charge = (amounts, sign = 1) => {
     for (const key of LIMIT_KEYS) used[key] += sign * (amounts[key] ?? 0);
-  }
+  };
+  const snapshot = (permitRecord) => deepFreeze(structuredClone(permitRecord));
+  const taskPermits = (taskId) => [...permits.values()].filter((item) => item.taskId === taskId);
+  const unresolvedUncertain = (taskId) => taskPermits(taskId).filter((item) => item.state === "uncertain");
+  const inFlight = (taskId) => taskPermits(taskId).filter((item) => item.state === "entered");
 
-  function unresolvedUncertain(taskId) {
-    return [...permits.values()].filter((permit) => permit.taskId === taskId && permit.state === "uncertain");
-  }
-
-  // Everything a permit depends on, evaluated in one synchronous step.
-  // `qualification` is the role context (task, risk, language, runtime, prompt, tools,
-  // schema, effort); the fingerprint is computed per route because it includes the model.
-  function evaluate({ taskId, taskGeneration, fenceGeneration, coordinatorEpoch, role, route, qualification, estimate, kind = "initial" }) {
+  function evaluate({ taskId, taskGeneration, coordinatorEpoch, role, route, qualification, estimate = {}, kind = "initial" }) {
     const reasons = [];
     if (closed) return { code: "closed", reasons: ["coordinator closed; no new attempts, retries or reroutes"] };
     if (envelopeErrors.length) return { code: "no-authority", reasons: envelopeErrors };
-    if (now() >= envelope.expiresAt) return { code: "expired", reasons: ["authorization envelope expired"] };
+    if (now() >= frozenEnvelope.expiresAt) return { code: "expired", reasons: ["authorization envelope expired"] };
+    if (taskId !== provenance.taskId) return { code: "wrong-task", reasons: [`dispatcher is bound to ${provenance.taskId}, not ${taskId}`] };
+    if (taskGeneration !== currentGeneration(taskId)) return { code: "stale-fence", reasons: ["task generation changed in shared state; re-read before dispatch"] };
     const coordinator = currentCoordinator(provenance);
     if (!coordinator || coordinator.epoch !== coordinatorEpoch) reasons.push("dispatch must come from the current coordinator epoch");
-    if (taskGeneration !== fenceGeneration) reasons.push("task fence generation changed; re-read shared state before dispatch");
+    const estimateErrors = amountErrors(estimate, ESTIMATE_KEYS, "estimate");
+    if (estimateErrors.length) return { code: "invalid-request", reasons: estimateErrors };
+    if (!["initial", "retry", "repair"].includes(kind)) return { code: "invalid-request", reasons: [`unknown attempt kind ${kind}`] };
     const routeCheck = checkDelegatedRoute(policy, { role, route });
     if (!routeCheck.ok) return { code: "policy", reasons: routeCheck.reasons };
     const expectedFunding = FUNDING_FOR_PURPOSE[route.purpose];
-    if (envelope.funding !== expectedFunding) reasons.push(`envelope funds ${envelope.funding}, route purpose needs ${expectedFunding}`);
+    if (frozenEnvelope.funding !== expectedFunding) reasons.push(`envelope funds ${frozenEnvelope.funding}, route purpose needs ${expectedFunding}`);
     const access = canInvoke(route.access);
     if (!access.ok) return { code: "no-authority", reasons: [`route access incomplete: ${access.reason}`] };
-    let fingerprint = null;
-    try {
-      fingerprint = qualificationFingerprint({ ...qualification, role, modelId: route.catalogEntry?.modelId });
-    } catch (error) {
-      reasons.push(`qualification context incomplete: ${error.message}`);
-    }
-    if (fingerprint && (!route.catalogEntry || !qualificationFor(route.catalogEntry, fingerprint))) {
-      reasons.push("route is not qualified for this role fingerprint");
+    // The qualification must belong to the model this route actually serves.
+    if (!route.catalogEntry || route.catalogEntry.modelId !== route.identity?.observedModel) {
+      reasons.push("route catalog entry does not match its observed model");
+    } else {
+      let fingerprint = null;
+      try {
+        fingerprint = qualificationFingerprint({ ...qualification, role, modelId: route.catalogEntry.modelId });
+      } catch (error) {
+        reasons.push(`qualification context incomplete: ${error.message}`);
+      }
+      if (fingerprint && !qualificationFor(route.catalogEntry, fingerprint)) reasons.push("route is not qualified for this role fingerprint");
     }
     if (role === "implement") {
       const writer = checkWriter(provenance, route.identity);
       if (!writer.ok) reasons.push(...writer.reasons);
     }
+    if (role === "review") {
+      const eligibility = reviewEligibility(provenance, route.identity, { purpose: route.purpose });
+      if (!eligibility.eligible) reasons.push(...eligibility.blockers);
+    }
     if (reasons.length) return { code: "policy", reasons };
     if (unresolvedUncertain(taskId).length) return { code: "unreconciled", reasons: ["an earlier attempt has uncertain effects; reconcile before new work"] };
-    const need = { calls: 1, retries: kind === "retry" ? 1 : 0, repairs: kind === "repair" ? 1 : 0, ...estimate };
+    if (inFlight(taskId).length) return { code: "unreconciled", reasons: ["an attempt on this task is still running; settle it first"] };
+    // Counters come from history, not from the caller: any prior attempt on this
+    // task makes the next one a retry unless it is an explicit repair.
+    const prior = taskPermits(taskId).filter((item) => item.state !== "released").length;
+    const need = {
+      ...Object.fromEntries(ESTIMATE_KEYS.map((key) => [key, estimate[key] ?? 0])),
+      calls: 1,
+      retries: kind !== "repair" && prior > 0 ? 1 : 0,
+      repairs: kind === "repair" ? 1 : 0,
+    };
     const left = remaining();
-    const over = LIMIT_KEYS.filter((key) => (need[key] ?? 0) > left[key]);
+    const over = LIMIT_KEYS.filter((key) => need[key] > left[key]);
     if (over.length) return { code: "limit", reasons: over.map((key) => `${key}: need ${need[key]}, remaining ${left[key]}`) };
     return { code: "ok", need };
   }
@@ -97,18 +139,19 @@ export function createDispatcher({ policy, provenance, envelope, now = () => Dat
     if (decision.code !== "ok") throw new DispatchDenied(decision.code, decision.reasons);
     charge(decision.need);
     const id = `permit-${(sequence += 1)}`;
-    permits.set(id, {
+    const record = {
       id,
       taskId: request.taskId,
       role: request.role,
       routeId: request.route.id,
       families: [...request.route.identity.families],
       kind: request.kind ?? "initial",
-      reserved: decision.need,
+      reserved: { ...decision.need },
       state: "reserved",
       settled: null,
-    });
-    return { id, reserved: decision.need };
+    };
+    permits.set(id, record);
+    return snapshot({ id, reserved: record.reserved });
   }
 
   function get(id) {
@@ -120,83 +163,94 @@ export function createDispatcher({ policy, provenance, envelope, now = () => Dat
   function enter(id) {
     const found = get(id);
     if (found.state !== "reserved") throw new Error(`permit ${id} is ${found.state}`);
+    const blocked = closed ? ["closed", "coordinator closed before launch"] : now() >= frozenEnvelope.expiresAt ? ["expired", "envelope expired before launch"] : null;
+    if (blocked) {
+      charge(found.reserved, -1);
+      found.state = "released";
+      throw new DispatchDenied(blocked[0], [blocked[1]]);
+    }
     found.state = "entered";
-    return found;
+    return snapshot(found);
   }
 
-  // Release an unentered permit: nothing ran, so the reservation returns.
   function release(id) {
     const found = get(id);
-    if (found.state === "released") return found;
+    if (found.state === "released") return snapshot(found);
     if (found.state !== "reserved") throw new Error(`permit ${id} was entered; settle it instead`);
     charge(found.reserved, -1);
     found.state = "released";
-    return found;
+    return snapshot(found);
   }
 
-  // Settle an entered permit. Known usage replaces the reservation; missing usage
-  // keeps the full reservation charged. Uncertain outcomes stay charged and block
-  // new work on the task until reconciled. Repeating the same settle is a no-op.
+  // Known usage replaces the reservation (never below the counted call); missing
+  // usage keeps the full reservation; uncertain outcomes stay charged and block
+  // new work until reconciled. Repeating the same settle is a no-op.
   function settle(id, { outcome, usage = null }) {
     const found = get(id);
     const settlement = JSON.stringify({ outcome, usage });
     if (found.settled) {
-      if (found.settled === settlement) return found;
+      if (found.settled === settlement) return snapshot(found);
       throw new Error(`permit ${id} already settled differently`);
     }
     if (found.state !== "entered") throw new Error(`permit ${id} must be entered before settling`);
     if (!["success", "failure", "uncertain"].includes(outcome)) throw new Error(`unknown outcome ${outcome}`);
+    const usageErrors = amountErrors(usage, ESTIMATE_KEYS, "usage");
+    if (usageErrors.length) throw new Error(usageErrors.join("; "));
     found.settled = settlement;
     if (outcome === "uncertain" || !usage) {
       found.state = outcome === "uncertain" ? "uncertain" : "settled-usage-unknown";
-      return found;
+      return snapshot(found);
     }
-    // Actual usage replaces the estimate, but never below the counted call itself.
     const actual = { ...found.reserved, ...usage, calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs };
     charge(found.reserved, -1);
     charge(actual);
     found.charged = actual;
     found.state = outcome;
-    return found;
+    return snapshot(found);
   }
 
   function reconcile(id, { observed, usage = null }) {
     const found = get(id);
     if (found.state !== "uncertain") throw new Error(`permit ${id} is not uncertain`);
-    if (observed === "unknown") return found;
+    if (!["completed", "not-run", "unknown"].includes(observed)) throw new Error(`unknown reconciliation outcome ${observed}`);
+    const usageErrors = amountErrors(usage, ESTIMATE_KEYS, "usage");
+    if (usageErrors.length) throw new Error(usageErrors.join("; "));
+    if (observed === "unknown") return snapshot(found);
     if (observed === "not-run") {
       charge(found.reserved, -1);
       charge({ calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs });
     } else if (usage) {
       charge(found.reserved, -1);
-      charge({ ...found.reserved, ...usage, calls: found.reserved.calls });
+      charge({ ...found.reserved, ...usage, calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs });
     }
     found.state = observed === "completed" ? "reconciled-completed" : "reconciled-not-run";
-    return found;
+    return snapshot(found);
   }
 
-  // Automatic fallback after a classified failure, while the coordinator is active.
-  // candidates: preapproved routes in preference order.
-  function selectFallback({ failure, request, candidates, reviewerFamilies }) {
+  // Automatic fallback after a classified failure of a settled attempt, while the
+  // coordinator is active. candidates: preapproved routes in preference order.
+  function selectFallback({ failure, failedPermitId, request, candidates, reviewerFamilies }) {
     if (!FALLBACK_TRIGGERS.includes(failure?.class)) {
       return { ok: false, code: "not-a-fallback-trigger", reasons: [`${failure?.class ?? "unknown"} failures do not permit rerouting`] };
     }
-    const failedRouteId = request.route.id;
+    const failed = failedPermitId ? permits.get(failedPermitId) : null;
+    if (!failed || failed.taskId !== request.taskId) return { ok: false, code: "invalid-request", reasons: ["fallback must name the failed permit of this task"] };
+    // The failed call's effects must be known before anything else runs.
+    if (!SETTLED_STATES.has(failed.state) || failed.state === "reconciled-completed") {
+      return { ok: false, code: "unreconciled", reasons: [`failed attempt is ${failed.state}; reconcile its effects before fallback`] };
+    }
     const blocked = [];
     for (const route of candidates) {
-      if (route.id === failedRouteId) continue;
+      if (route.id === failed.routeId) continue;
       const decision = evaluate({ ...request, route });
       if (decision.code !== "ok") {
         blocked.push(`${route.id}: ${decision.code} (${decision.reasons.join("; ")})`);
-        // Task- or envelope-wide blockers apply to every route; stop instead of shopping.
         if (GLOBAL_BLOCKERS.has(decision.code)) return { ok: false, code: decision.code, reasons: decision.reasons, blocked };
         continue;
       }
       if (request.role === "implement") {
-        // The prospective author must leave at least one independent reviewer family.
         const afterAuthor = new Set([...relevantFamilies(provenance), ...route.identity.families]);
-        const left = reviewerFamilies.filter((family) => !afterAuthor.has(family));
-        if (!left.length) {
+        if (!reviewerFamilies.some((family) => !afterAuthor.has(family))) {
           blocked.push(`${route.id}: would consume the last independent reviewer family`);
           continue;
         }
@@ -221,6 +275,6 @@ export function createDispatcher({ policy, provenance, envelope, now = () => Dat
     },
     usage: () => ({ ...used }),
     remaining,
-    permits: () => [...permits.values()].map((item) => ({ ...item })),
+    permits: () => [...permits.values()].map(snapshot),
   };
 }
