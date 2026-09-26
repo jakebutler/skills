@@ -44,7 +44,14 @@ if (scenario === "spawn-grandchild") {
     fs.writeFileSync(process.env.FAKE_OPENCODE_COUNTER, String(count + 1));
     effective = count === 0 ? "broken" : "implement";
   }
-  write("src/slugify.mjs", effective === "broken" ? broken : solution);
+  // vary: each run writes a slightly different (still correct) implementation.
+  if (scenario === "vary" && process.env.FAKE_OPENCODE_COUNTER) {
+    const count = fs.existsSync(process.env.FAKE_OPENCODE_COUNTER) ? Number(fs.readFileSync(process.env.FAKE_OPENCODE_COUNTER, "utf8")) : 0;
+    fs.writeFileSync(process.env.FAKE_OPENCODE_COUNTER, String(count + 1));
+    write("src/slugify.mjs", `${solution}// revision ${count}\n`);
+  } else {
+    write("src/slugify.mjs", effective === "broken" ? broken : solution);
+  }
   emit({ type: "tool_use", part: { tool: "edit", state: { status: "completed", input: { filePath: "src/slugify.mjs" }, output: "ok" } } });
   if (scenario === "out-of-scope") write("package.json", '{ "name": "tampered" }\n');
   if (scenario === "commit") {

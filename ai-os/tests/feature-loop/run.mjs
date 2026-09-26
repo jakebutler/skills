@@ -52,6 +52,7 @@ const server = await startFakeDoServer({
     "loop-review": (body) => {
       reviewState.calls += 1;
       if (reviewState.mode === "down") return { status: 500, raw: "{}" };
+      if (reviewState.mode === "hang") return { hang: true };
       const clean = { candidateId: candidateOf(body), verdict: "no-findings", findings: [], coverage: { filesReviewed: ["src/slugify.mjs"] }, needsExpansion: [] };
       if (reviewState.mode === "p1-then-clean" && reviewState.calls === 1) {
         return reply({ ...clean, verdict: "findings", findings: [{ severity: "P1", title: "unicode input", path: "src/slugify.mjs", line: 2, failure: "non-ASCII letters are dropped", evidence: "[^a-z0-9]" }] });
@@ -61,17 +62,17 @@ const server = await startFakeDoServer({
   },
 });
 
-async function setup({ scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false } = {}) {
+async function setup({ scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
   reviewState.calls = 0;
-  const coordinatorIdentity = observeIdentity({ host: "codex", sessionId: "codex-session-1", observedModel: "gpt-6-sol", provider: "openai", evidenceSource: "host-session-header" });
+  const coordinatorIdentity = observeIdentity({ host: coordinatorHost, sessionId: "codex-session-1", observedModel: coordinatorHost === "codex" ? "gpt-6-sol" : "glm-5.3", provider: coordinatorHost === "codex" ? "openai" : "digitalocean", evidenceSource: "host-session-header" });
   const provenance = createProvenance("lab-task-1");
   bindCoordinator(provenance, coordinatorIdentity);
   const scope = { projectId: "lab-demo", lab: { campaign: "dev-smoke", arm: "codex-do", trial: `t-${Math.random().toString(36).slice(2, 8)}` }, audience: "participant" };
-  const state = await createStateAdapter({ scope, coordinator: { subject: "coordinator@codex-session-1" }, worker: { subject: "worker@opencode" } });
+  const state = Object.assign(await createStateAdapter({ scope, coordinator: { subject: "coordinator@codex-session-1" }, worker: { subject: "worker@opencode" } }), stateOverrides);
   const dispatcher = createDispatcher({
     policy: { ...DEFAULT_POLICY },
     provenance,
-    envelope: { id: "dev-smoke-fixture", funding: "downstream-do", expiresAt: Date.now() + 3_600_000, limits: { ...TEST_ENVELOPE_LIMITS }, cashFallback: false },
+    envelope: { id: "dev-smoke-fixture", funding: "downstream-do", expiresAt: Date.now() + 3_600_000, limits: { ...limits }, cashFallback: false },
     currentGeneration: () => state.currentGeneration(),
   });
   const session = createSession({ dispatcher, supervisor: { kind: survivesParent ? "detached" : "in-process", survivesParent } });
@@ -79,15 +80,15 @@ async function setup({ scenario = "implement", reviewers: reviewerModels = ["kim
   const counter = path.join(root, `counter-${Math.random()}`);
   const author = {
     route: makeRoute("glm-5.3"),
-    model: "glm-5.3",
+    model: authorModel,
     qualification: QUALIFICATION,
-    executor: createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_COUNTER: counter } }),
+    executor: createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_COUNTER: counter, ...(fakeModel ? { FAKE_OPENCODE_MODEL: fakeModel } : {}) } }),
   };
   const reviewers = reviewerModels.map((model) => ({ route: { ...makeRoute(model, { role: "review", host: "do-transport" }), model: "loop-review" }, qualification: QUALIFICATION }));
   const run = () =>
     runFeatureLoop({
       task: { id: "lab-task-1", scope, title: "slugify", acceptance: ["public tests pass"] },
-      packet,
+      packet: loopPacket,
       sourceRepo: source,
       baseCommit,
       policy: { ...DEFAULT_POLICY },
@@ -132,12 +133,22 @@ try {
   // Review finds a P1: one bounded repair, re-review of the new candidate.
   {
     reviewState.mode = "p1-then-clean";
-    const { run, dispatcher } = await setup();
+    const { run, dispatcher } = await setup({ scenario: "vary" });
     const report = await run();
     assert.equal(report.status, "ready", JSON.stringify(report.blockers));
     assert.deepEqual(report.attempts.map((attempt) => attempt.kind), ["initial", "repair"]);
     assert.deepEqual(report.reviews.map((review) => review.status), ["findings", "no-findings"]);
     assert.equal(dispatcher.usage().repairs, 1);
+    reviewState.mode = "clean";
+  }
+
+  // A repair that reproduces the same tree cannot clear the earlier P1 on it.
+  {
+    reviewState.mode = "p1-then-clean";
+    const { run } = await setup();
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /unresolved P1: unicode input/);
     reviewState.mode = "clean";
   }
 
@@ -175,6 +186,76 @@ try {
     assert.equal(report.status, "blocked");
     assert.match(report.blockers[0], /reviewer reservation failed/);
     assert.equal(dispatcher.permits().length, 0);
+  }
+
+  // The coordinator must satisfy the profile; the author model must match its route.
+  {
+    const { run, dispatcher } = await setup({ coordinatorHost: "opencode" });
+    const report = await run();
+    assert.match(report.blockers[0], /coordinator not allowed by codex-do/);
+    assert.equal(dispatcher.permits().length, 0);
+    const mismatch = await (await setup({ authorModel: "glm-5.3-flash" })).run();
+    assert.match(mismatch.blockers[0], /author model does not match its permitted route/);
+  }
+
+  // The model that actually wrote must be the permitted route.
+  {
+    const { run } = await setup({ fakeModel: "glm-5.3-flash" });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /observed writer glm-5\.3-flash does not match the permitted route/);
+  }
+
+  // A quarantined finalization stops the loop.
+  {
+    const { run } = await setup({ stateOverrides: { finalizeAttempt: async () => ({ accepted: false, quarantineId: "q" }) } });
+    const report = await run();
+    assert.match(report.blockers.join(), /quarantined the writer result/);
+  }
+
+  // A denied writer dispatch releases the shared claim.
+  {
+    const { run, state } = await setup({ limits: { ...TEST_ENVELOPE_LIMITS, credits: 0.1 } });
+    const report = await run();
+    assert.match(report.blockers[0], /implement dispatch denied \(limit\)/);
+    const task = await state.getTask(report.sharedTaskId);
+    assert.equal(task.state, "open");
+    assert.equal(state.dump().attempts[0].state, "abandoned");
+  }
+
+  // A check that times out has no exit code; the checkpoint still records it.
+  {
+    const hangingCheck = buildWorkerPacket({ goal: packet.goal, permittedPaths: ["src/**"], focusedChecks: [{ command: ["node", "-e", "setTimeout(() => {}, 5000)"], timeoutMs: 200 }], limits: { wallMs: 20_000 } });
+    const { run } = await setup({ loopPacket: hangingCheck });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.deepEqual(report.checkpoint.checks.map((check) => check.exitCode), [-1]);
+  }
+
+  // Checkpoint storage failure keeps local recovery evidence and blocks readiness.
+  {
+    const { run } = await setup({ stateOverrides: { recordArtifact: async () => { throw new Error("service unavailable"); } } });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /checkpoint storage unavailable/);
+    assert.ok(fs.existsSync(report.localCheckpoint));
+  }
+
+  // Close during review interrupts it: no readiness.
+  {
+    reviewState.mode = "hang";
+    const { run, session } = await setup();
+    const closer = setInterval(() => {
+      if (reviewState.calls > 0) {
+        clearInterval(closer);
+        session.close();
+      }
+    }, 20);
+    const report = await run();
+    clearInterval(closer);
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /review interrupted/);
+    reviewState.mode = "clean";
   }
 
   // Coordinator closes mid-attempt without a surviving supervisor: interrupted, uncertain.

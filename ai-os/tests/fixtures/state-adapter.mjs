@@ -18,6 +18,7 @@ export async function createStateAdapter({ scope, coordinator, worker, now = () 
       return claim;
     },
     markEntered: (args) => mutate((tx) => core.markEntered(tx, worker, { ...args, now: now() })),
+    releaseAttempt: (args) => mutate((tx) => core.releaseAttempt(tx, worker, { ...args, now: now() })),
     finalizeAttempt: (args) => mutate((tx) => core.finalizeAttempt(tx, worker, { ...args, now: now() })),
     reopenForRepair: (args) => mutate((tx) => core.reopenForRepair(tx, coordinator, { ...args, now: now() })),
     recordReview: (args) => mutate((tx) => core.recordReview(tx, coordinator, { ...args, now: now() })),
