@@ -249,7 +249,7 @@ explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-ex
 assert.equal(explicitDistinctLifecycleKeys.report().reconciliation.reservations, 2, "unrelated explicit lifecycle keys remain separate");
 
 const initialInferenceKeySnapshot = createTelemetryLedger();
-initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, dedupKey: "inference:inference-initial", cost: { credits: 1 } });
+initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, dedupKey: "inference:inference-initial:reservation:permit-initial", cost: { credits: 1 } });
 initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, cost: { credits: 1 } });
 assert.equal(initialInferenceKeySnapshot.report().reconciliation.reservations, 1, "initial inference-only keys migrate to current generated keys");
 
