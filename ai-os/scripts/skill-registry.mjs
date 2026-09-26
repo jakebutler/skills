@@ -20,7 +20,7 @@ export const TASK_CLASSES = [
 ];
 export const SURFACES = ["backend", "ui", "copy", "docs", "infra"];
 export const COPY_MODES = ["none", "supplied", "author", "edit"];
-export const PROFILES = ["codex-do", "do-strict"];
+export const PROFILES = ["codex-do", "do-open-only"];
 
 const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 

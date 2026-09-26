@@ -97,7 +97,7 @@ const hostile = selectSkills(registry, {
   taskClass: "implement",
   surfaces: ["ui"],
   requested: ["gsd", "openspec-apply", "bmad-brainstorming", "codex-review", "glm-frontend-patch-runner", "totally-new-skill"],
-  profile: "do-strict",
+  profile: "do-open-only",
 });
 assert.deepEqual(hostile.blocked.map((item) => item.id).sort(), [
   "bmad-brainstorming",
