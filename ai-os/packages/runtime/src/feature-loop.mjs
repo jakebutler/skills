@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildCheckpoint, persistCheckpoint } from "./lifecycle.mjs";
@@ -41,7 +42,7 @@ export async function runFeatureLoop({
   guidance = [],
   maxRepairs = 1,
   root,
-  localCheckpointDir = path.join(root ?? os.tmpdir(), "ai-os-local-checkpoints"),
+  localCheckpointDir = null, // default: a private per-run directory, created only if needed
   now = () => Date.now(),
 }) {
   const report = { taskId: task.id, attempts: [], reviews: [], blockers: [], status: "blocked" };
@@ -266,7 +267,8 @@ export async function runFeatureLoop({
         finalReport.status = "blocked";
         finalReport.blockers.push(`shared checkpoint storage unavailable: ${storeError.message}`);
         checkpoint = checkpointFor(finalReport);
-        const stored = await persistCheckpoint(checkpoint, { store: () => Promise.reject(storeError), localDir: localCheckpointDir });
+        const localDir = localCheckpointDir ?? fs.mkdtempSync(path.join(root ?? os.tmpdir(), "ai-os-checkpoint-"));
+        const stored = await persistCheckpoint(checkpoint, { store: () => Promise.reject(storeError), localDir });
         finalReport.localCheckpoint = stored.localRecovery;
       }
     }

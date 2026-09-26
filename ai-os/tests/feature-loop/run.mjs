@@ -263,6 +263,8 @@ try {
     const local = JSON.parse(fs.readFileSync(report.localCheckpoint, "utf8"));
     assert.equal(local.stopReason, "blocked", "local recovery evidence does not claim readiness");
     assert.match(local.nextAction, /^resolve:/);
+    assert.equal(fs.statSync(report.localCheckpoint).mode & 0o077, 0, "recovery evidence is owner-only");
+    assert.equal(fs.statSync(path.dirname(report.localCheckpoint)).mode & 0o077, 0);
   }
 
   // Close during review interrupts it: no readiness.

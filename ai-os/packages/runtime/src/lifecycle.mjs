@@ -288,9 +288,10 @@ export async function persistCheckpoint(checkpoint, { store, localDir }) {
     const receipt = await store(checkpoint);
     return { stored: true, receipt };
   } catch (error) {
-    fs.mkdirSync(localDir, { recursive: true });
+    // Recovery evidence can name tasks, commands and blockers: owner-only access.
+    fs.mkdirSync(localDir, { recursive: true, mode: 0o700 });
     const file = path.join(localDir, `checkpoint-${checkpoint.taskId}-${Date.now()}.json`);
-    fs.writeFileSync(file, `${JSON.stringify(checkpoint, null, 2)}\n`);
+    fs.writeFileSync(file, `${JSON.stringify(checkpoint, null, 2)}\n`, { mode: 0o600 });
     return { stored: false, localRecovery: file, blocker: `shared checkpoint storage unavailable: ${error.message}` };
   }
 }
