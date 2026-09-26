@@ -1,0 +1,256 @@
+import crypto from "node:crypto";
+import { resolveScope } from "./reader.mjs";
+
+// Query-aware context assembly (S08). Deterministic lexical/structural retrieval over
+// an authorized source snapshot, scoped lessons and raw artifacts. Mandatory guidance
+// and decision-critical spans are pinned; optional chunks get a visibility level.
+// When the pinned set does not fit, the result asks for decomposition or expansion;
+// evidence is never blind-truncated.
+
+const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+export const VISIBILITY_LEVELS = Object.freeze(["hide", "short", "long", "full"]);
+const LONG_LINES = 30;
+const DECLARATION = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/;
+const CALL = /\b([A-Za-z_$][\w$]*)\s*\(/g;
+const KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "function", "return", "typeof", "await", "new"]);
+// Raw evidence can be shared between readers and independent reviewers; persuasive
+// summaries and verdicts cannot reach an independent evaluation.
+const RAW_ARTIFACT_KINDS = new Set(["source-snapshot", "check-log", "patch", "retrieval"]);
+const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
+
+const tokensOf = (text) => [...new Set(String(text).toLowerCase().match(/[a-z0-9_]+/g) ?? [])].filter((word) => word.length >= 3);
+export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
+
+// Chunk each file at top-level declarations. Identity binds path, range, content and tree.
+export function indexSnapshot({ repoRoot, tree, scope, excludes }) {
+  if (!/^[0-9a-f]{40}$/.test(tree ?? "")) throw new Error("indexSnapshot needs the snapshot's git tree id");
+  const { resolved, errors } = resolveScope(repoRoot, scope, excludes ? { excludes } : undefined);
+  const chunks = [];
+  for (const file of resolved) {
+    const starts = [];
+    for (let index = file.startLine - 1; index < file.endLine; index += 1) {
+      const match = DECLARATION.exec(file.lines[index]);
+      if (match && !/^\s/.test(file.lines[index])) starts.push({ line: index + 1, symbol: match[1] });
+    }
+    if (!starts.length || starts[0].line > file.startLine) starts.unshift({ line: file.startLine, symbol: null });
+    starts.forEach((start, position) => {
+      const endLine = (starts[position + 1]?.line ?? file.endLine + 1) - 1;
+      const text = file.lines.slice(start.line - 1, endLine).join("\n");
+      if (!text.trim()) return;
+      const references = [...new Set([...text.matchAll(CALL)].map((match) => match[1]).filter((name) => !KEYWORDS.has(name) && name !== start.symbol))];
+      chunks.push({ id: `${file.path}#L${start.line}-L${endLine}@${sha256(text).slice(0, 12)}`, kind: "source", path: file.path, startLine: start.line, endLine, symbol: start.symbol, text, fileHash: file.fileHash, tree, references });
+    });
+  }
+  return { tree, digest: sha256(JSON.stringify(chunks.map((chunk) => chunk.id))), chunks, errors };
+}
+
+function render(chunk, level, queryTokens) {
+  const lines = chunk.text.split("\n");
+  if (level === "full") return chunk.text;
+  if (level === "long") return lines.length <= LONG_LINES ? chunk.text : `${lines.slice(0, LONG_LINES).join("\n")}\n… [${chunk.id}: ${lines.length - LONG_LINES} more lines; request full]`;
+  // short: the declaration plus every line that mentions the query, with line numbers.
+  const keep = lines.map((line, index) => ({ line, number: chunk.startLine + index })).filter(({ line }, index) => index === 0 || tokensOf(line).some((token) => queryTokens.has(token)));
+  return `${keep.map(({ line, number }) => `${number}: ${line}`).join("\n")}\n… [${chunk.id}: short view; request full]`;
+}
+
+function score(chunk, queryTokens) {
+  const words = tokensOf(chunk.text);
+  const hits = words.filter((word) => queryTokens.has(word)).length;
+  return hits + (chunk.symbol && queryTokens.has(chunk.symbol.toLowerCase()) ? 3 : 0);
+}
+
+// mandatory: rendered instruction fragments [{ id, text }] — always in the stable prefix.
+// pinned: symbols (or chunk ids) the decision depends on — always full, with their callers.
+// wider: optional index over the rest of the repository, used only to find critical
+// callers outside the task scope; they need an explicit expansion grant.
+export function assembleContext({
+  query,
+  index,
+  currentTree,
+  scopeKey,
+  role = "implement",
+  mandatory = [],
+  pinned = [],
+  lessons = [],
+  artifacts = [],
+  wider = null,
+  expansions = [],
+  authorize,
+  budgetTokens,
+  currentFileHashes = null,
+}) {
+  if (typeof authorize !== "function") throw new Error("assembleContext needs an authorize(item) check");
+  if (!Number.isInteger(budgetTokens) || budgetTokens <= 0) throw new Error("budgetTokens must be a positive integer");
+  const queryTokens = new Set(tokensOf(query));
+  const rejected = [];
+  let denied = 0;
+  // Authorization first: nothing unauthorized is ranked, rendered or counted by name.
+  const allowed = (item) => {
+    if (authorize(item)) return true;
+    denied += 1;
+    return false;
+  };
+  const fresh = (chunk) => {
+    if (chunk.tree !== currentTree) return `snapshot ${chunk.tree.slice(0, 12)} is not the current tree`;
+    if (currentFileHashes && currentFileHashes[chunk.path] !== chunk.fileHash) return "file changed since it was indexed";
+    return null;
+  };
+  const chunks = index.chunks.filter(allowed).filter((chunk) => {
+    const stale = fresh(chunk);
+    if (stale) rejected.push({ id: chunk.id, reason: stale });
+    return !stale;
+  });
+
+  const scopedLessons = lessons.filter(allowed).filter((lesson) => {
+    const own = lesson.scopeKey === scopeKey;
+    const promoted = Boolean(lesson.promotionId) && Boolean(lesson.promotedFrom);
+    const reason = lesson.status !== "verified" ? "lesson is not verified" : lesson.current === false ? "lesson is not current" : own || promoted ? null : "lesson belongs to another scope";
+    if (reason) rejected.push({ id: `lesson:${lesson.identity}`, reason });
+    return !reason;
+  });
+  const sharedArtifacts = artifacts.filter(allowed).filter((artifact) => {
+    const raw = RAW_ARTIFACT_KINDS.has(artifact.kind);
+    let reason = INDEPENDENT_ROLES.has(role) && !raw ? `${artifact.kind} would contaminate an independent ${role}` : null;
+    // A summary is usable only while every source it cites is present and current.
+    if (!reason && artifact.kind === "summary") {
+      const known = new Set(chunks.map((chunk) => chunk.id));
+      const missing = (artifact.references ?? []).filter((id) => !known.has(id));
+      if (!artifact.references?.length || missing.length) reason = `summary cites stale or missing sources: ${missing.join(", ") || "none cited"}`;
+    }
+    if (reason) rejected.push({ id: `artifact:${artifact.id}`, reason });
+    return !reason;
+  });
+
+  // Pinned spans and every caller of a pinned symbol are critical.
+  const isPinned = (chunk) => pinned.includes(chunk.id) || (chunk.symbol && pinned.includes(chunk.symbol));
+  const pinnedChunks = chunks.filter(isPinned);
+  const pinnedSymbols = new Set(pinnedChunks.map((chunk) => chunk.symbol).filter(Boolean));
+  const missingPins = pinned.filter((pin) => !pinnedChunks.some((chunk) => chunk.id === pin || chunk.symbol === pin));
+  const callers = chunks.filter((chunk) => !isPinned(chunk) && chunk.references.some((name) => pinnedSymbols.has(name)));
+  const expansionRequests = [];
+  const expanded = [];
+  if (wider) {
+    const inScope = new Set(chunks.map((chunk) => chunk.path));
+    for (const chunk of wider.chunks.filter(allowed)) {
+      if (inScope.has(chunk.path) || !chunk.references.some((name) => pinnedSymbols.has(name))) continue;
+      if (fresh(chunk)) continue;
+      if (expansions.includes(chunk.path)) expanded.push(chunk);
+      else if (!expansionRequests.some((request) => request.path === chunk.path)) expansionRequests.push({ path: chunk.path, symbol: chunk.symbol, reason: `calls pinned ${chunk.references.filter((name) => pinnedSymbols.has(name)).join(", ")}` });
+    }
+  }
+  const critical = [...pinnedChunks, ...callers, ...expanded];
+
+  const stablePrefix = [...mandatory].sort((a, b) => a.id.localeCompare(b.id)).map(({ id, text }) => ({ id, level: "full", text }));
+  const items = [];
+  let used = stablePrefix.reduce((sum, item) => sum + estimateTokens(item.text), 0);
+  for (const chunk of critical) {
+    items.push({ id: chunk.id, kind: "source", level: "full", reason: isPinned(chunk) ? "pinned" : "critical-caller", tree: chunk.tree, text: chunk.text });
+    used += estimateTokens(chunk.text);
+  }
+  for (const lesson of scopedLessons) {
+    const text = `Lesson ${lesson.identity} v${lesson.version}: ${lesson.content?.guidance ?? ""}`;
+    items.push({ id: `lesson:${lesson.identity}@${lesson.version}`, kind: "lesson", level: "full", reason: lesson.promotionId ? "promoted-lesson" : "scoped-lesson", text });
+    used += estimateTokens(text);
+  }
+  const blockers = [];
+  if (missingPins.length) blockers.push(`pinned spans unavailable (stale, unauthorized or absent): ${missingPins.join(", ")}`);
+  if (expansionRequests.length) blockers.push(`critical callers outside scope need expansion: ${expansionRequests.map((request) => request.path).join(", ")}`);
+  if (used > budgetTokens) blockers.push(`mandatory and critical context needs ${used} tokens; budget ${budgetTokens}: decompose the task`);
+
+  // Optional chunks: highest score first, largest level that still fits.
+  const optional = chunks
+    .filter((chunk) => !critical.includes(chunk))
+    .map((chunk) => ({ chunk, score: score(chunk, queryTokens) }))
+    .sort((a, b) => b.score - a.score || a.chunk.id.localeCompare(b.chunk.id));
+  const visibility = [];
+  for (const { chunk, score: relevance } of optional) {
+    let level = "hide";
+    let text = "";
+    if (relevance > 0 && !blockers.length) {
+      for (const candidate of ["full", "long", "short"]) {
+        const rendered = render(chunk, candidate, queryTokens);
+        if (used + estimateTokens(rendered) <= budgetTokens) {
+          level = candidate;
+          text = rendered;
+          break;
+        }
+      }
+    }
+    visibility.push({ id: chunk.id, level, relevance });
+    if (level !== "hide") {
+      items.push({ id: chunk.id, kind: "source", level, reason: "query-relevant", tree: chunk.tree, text });
+      used += estimateTokens(text);
+    }
+  }
+  const temporary = sharedArtifacts.map((artifact) => ({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text: artifact.text ?? null }));
+  const prefixText = stablePrefix.map((item) => `${item.id}\n${item.text}`).join("\n\n");
+  return {
+    format: "ai-os-context-v1",
+    status: missingPins.length || expansionRequests.length ? "needs-expansion" : blockers.length ? "needs-decomposition" : "ready",
+    query,
+    scopeKey,
+    tree: currentTree,
+    stablePrefix: { digest: sha256(prefixText), items: stablePrefix },
+    taskContext: items,
+    temporary,
+    visibility,
+    rejected,
+    deniedCount: denied,
+    expansionRequests,
+    blockers,
+    usage: { estimatedTokens: used, budgetTokens },
+  };
+}
+
+// Shared immutable retrieval results: raw chunk ids only, keyed by scope, tree, index
+// and query. Every hit re-runs authorization; any denial is a miss, never a filter
+// that would reveal what exists.
+export function createRetrievalCache() {
+  const entries = new Map();
+  const keyOf = ({ scopeKey, tree, indexDigest, query }) => sha256(JSON.stringify([scopeKey, tree, indexDigest, query]));
+  return {
+    put(key, { kind = "retrieval", ids }) {
+      if (!RAW_ARTIFACT_KINDS.has(kind)) throw new Error(`${kind} is not a shareable raw retrieval artifact`);
+      entries.set(keyOf(key), Object.freeze([...ids]));
+    },
+    get(key, { authorize, resolve }) {
+      const ids = entries.get(keyOf(key));
+      if (!ids) return null;
+      const items = ids.map(resolve);
+      if (items.some((item) => !item || !authorize(item))) return null;
+      return items;
+    },
+    size: () => entries.size,
+  };
+}
+
+// Report what the host can do and what was measured. Nothing claims cache savings
+// unless the provider reported cached tokens for this call.
+export function cacheReport({ host, capabilities = {}, usage = null, prefixDigest }) {
+  const cachedTokens = Number.isFinite(usage?.cachedTokens) ? usage.cachedTokens : null;
+  return {
+    host,
+    prefixDigest,
+    promptCaching: capabilities.promptCaching ?? "unknown",
+    separatesPrefix: capabilities.separatesPrefix === true,
+    measured: cachedTokens !== null,
+    cachedTokens,
+    inputTokens: Number.isFinite(usage?.inputTokens) ? usage.inputTokens : null,
+    claim: cachedTokens === null ? "no cache measurement reported; savings unknown" : `${cachedTokens} cached input tokens reported by the provider`,
+  };
+}
+
+// Frozen-case comparison of static vs query-aware context. Smaller prompts alone never
+// activate the feature: success, omissions, cost and latency all have to hold up.
+export function contextActivationDecision({ baseline, candidate, minCases = 10 }) {
+  const reasons = [];
+  if (candidate.cases !== baseline.cases) reasons.push("arms ran different case sets");
+  if (candidate.cases < minCases) reasons.push(`only ${candidate.cases} frozen cases; need ${minCases}`);
+  if (candidate.successes < baseline.successes) reasons.push(`task success fell ${baseline.successes} -> ${candidate.successes}`);
+  if (candidate.criticalOmissions > baseline.criticalOmissions) reasons.push(`critical omissions rose ${baseline.criticalOmissions} -> ${candidate.criticalOmissions}`);
+  if (candidate.costUsd > baseline.costUsd) reasons.push("total cost rose");
+  if (candidate.latencyMs > baseline.latencyMs * 1.1) reasons.push("latency rose more than 10%");
+  const measuredGain = candidate.successes > baseline.successes || candidate.costUsd < baseline.costUsd || candidate.latencyMs < baseline.latencyMs;
+  if (!reasons.length && !measuredGain) reasons.push("no measured end-to-end gain (prompt-size reduction alone does not count)");
+  return { activate: reasons.length === 0, reasons };
+}

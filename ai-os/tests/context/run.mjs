@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { assembleContext, cacheReport, contextActivationDecision, createRetrievalCache, estimateTokens, indexSnapshot, VISIBILITY_LEVELS } from "../../packages/runtime/src/index.mjs";
+
+const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-context-"));
+const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+const write = (file, text) => {
+  fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+  fs.writeFileSync(path.join(repo, file), text);
+};
+
+try {
+  write("src/slug.mjs", ["// Slug helpers.", "export function slugify(title) {", "  return title.toLowerCase().replace(/[^a-z0-9]+/g, \"-\");", "}", "", "export function uniqueSlug(title, taken) {", "  const base = slugify(title);", "  return taken.has(base) ? `${base}-2` : base;", "}", ""].join("\n"));
+  write("src/articles.mjs", ["import { slugify } from \"./slug.mjs\";", "", "export function saveArticle(db, article) {", "  // Articles keep their first slug forever; renames never change it.", "  const slug = article.slug ?? slugify(article.title);", "  return db.insert({ ...article, slug });", "}", ""].join("\n"));
+  const filler = Array.from({ length: 80 }, (_, index) => `  total += ${index};`);
+  write("src/report.mjs", ["export function pageReport(rows) {", "  let total = 0;", ...filler, "  return { rows: rows.length, total, cursor: 'pagination' };", "}", ""].join("\n"));
+  write("scripts/import.mjs", ["import { slugify } from \"../src/slug.mjs\";", "export function importRow(row) {", "  return { ...row, slug: slugify(row.title) };", "}", ""].join("\n"));
+  git("init", "-q");
+  git("config", "user.email", "t@example.invalid");
+  git("config", "user.name", "t");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const taskScope = [{ path: "src/slug.mjs" }, { path: "src/articles.mjs" }, { path: "src/report.mjs" }];
+  const index = indexSnapshot({ repoRoot: repo, tree, scope: taskScope });
+  const wider = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "scripts/import.mjs" }] });
+  assert.deepEqual(index.errors, []);
+  assert.throws(() => indexSnapshot({ repoRoot: repo, tree: "HEAD", scope: taskScope }), /git tree id/);
+  const symbols = index.chunks.map((chunk) => chunk.symbol);
+  assert.deepEqual(symbols, [null, "slugify", "uniqueSlug", null, "saveArticle", "pageReport"]);
+  assert.ok(index.chunks.find((chunk) => chunk.symbol === "saveArticle").references.includes("slugify"));
+  assert.match(index.chunks[1].id, /^src\/slug\.mjs#L2-L5@[0-9a-f]{12}$/);
+  assert.deepEqual(indexSnapshot({ repoRoot: repo, tree, scope: taskScope }).digest, index.digest, "indexing is deterministic");
+
+  const scopeKey = "project:lab-backend";
+  const mandatory = [{ id: "review-gate", text: "Required: an outside-family review before readiness." }, { id: "checks", text: "Run the focused checks before reporting." }];
+  const allowAll = () => true;
+  const base = { query: "Why does renaming an article not change its slug?", index, currentTree: tree, scopeKey, mandatory, authorize: allowAll, budgetTokens: 2_000 };
+
+  // Critical caller survives; mandatory guidance is always first and full.
+  const ready = assembleContext({ ...base, pinned: ["slugify"] });
+  assert.equal(ready.status, "ready", ready.blockers.join());
+  assert.deepEqual(ready.stablePrefix.items.map((item) => item.id), ["checks", "review-gate"]);
+  const reasons = Object.fromEntries(ready.taskContext.map((item) => [item.id.split("#")[0] + ":" + item.reason, item.level]));
+  assert.equal(reasons["src/slug.mjs:pinned"], "full");
+  assert.equal(reasons["src/articles.mjs:critical-caller"], "full", "the caller of a pinned symbol is kept whole");
+  assert.ok(ready.visibility.every((entry) => VISIBILITY_LEVELS.includes(entry.level)));
+  assert.equal(ready.visibility.find((entry) => entry.id.startsWith("src/report.mjs")).level, "hide", "irrelevant chunks are hidden");
+  // An answerable question stays answerable: the deciding line is present.
+  assert.ok(ready.taskContext.some((item) => item.text.includes("renames never change it")));
+
+  // Compression under a tight budget keeps the answer via a short view of the relevant lines.
+  const tight = assembleContext({ ...base, query: "pagination cursor", budgetTokens: 120 });
+  const report = tight.taskContext.find((item) => item.id.startsWith("src/report.mjs"));
+  assert.ok(["long", "short"].includes(report.level), report.level);
+  assert.match(report.text, /request full/);
+  assert.match(report.text, /cursor: 'pagination'|pagination cursor/);
+
+  // A critical caller outside the task scope triggers expansion instead of silent loss.
+  const needs = assembleContext({ ...base, pinned: ["slugify"], wider });
+  assert.equal(needs.status, "needs-expansion");
+  assert.deepEqual(needs.expansionRequests.map((request) => request.path), ["scripts/import.mjs"]);
+  const granted = assembleContext({ ...base, pinned: ["slugify"], wider, expansions: ["scripts/import.mjs"] });
+  assert.equal(granted.status, "ready");
+  assert.ok(granted.taskContext.some((item) => item.id.startsWith("scripts/import.mjs") && item.reason === "critical-caller"));
+
+  // Mandatory and critical content never gets truncated to fit: decompose instead.
+  const tiny = assembleContext({ ...base, pinned: ["slugify"], budgetTokens: 40 });
+  assert.equal(tiny.status, "needs-decomposition");
+  assert.ok(tiny.taskContext.every((item) => item.level === "full"), "nothing pinned is shortened");
+  assert.ok(tiny.stablePrefix.items.length === 2, "mandatory guidance cannot be ranked away");
+  assert.ok(tiny.visibility.every((entry) => entry.level === "hide"));
+
+  // Stale source is rejected; a stale pin blocks.
+  const staleTree = "f".repeat(40);
+  const stale = assembleContext({ ...base, currentTree: staleTree, pinned: ["slugify"] });
+  assert.equal(stale.status, "needs-expansion");
+  assert.ok(stale.rejected.every((item) => /not the current tree/.test(item.reason)));
+  assert.match(stale.blockers[0], /pinned spans unavailable/);
+  const changedFile = assembleContext({ ...base, currentFileHashes: Object.fromEntries(index.chunks.map((chunk) => [chunk.path, chunk.path === "src/articles.mjs" ? "0".repeat(64) : chunk.fileHash])) });
+  assert.ok(changedFile.rejected.some((item) => item.id.startsWith("src/articles.mjs") && /file changed/.test(item.reason)));
+
+  // Lessons: own scope or an approved promotion only; never proposals or other trials.
+  const lesson = (overrides) => ({ identity: "slug-rule", version: 1, status: "verified", current: true, scopeKey, content: { guidance: "Keep first slugs." }, ...overrides });
+  const withLessons = assembleContext({
+    ...base,
+    lessons: [lesson({}), lesson({ identity: "other-trial", scopeKey: "project:lab-backend|trial:t2" }), lesson({ identity: "proposal", status: "procedural-proposal" }), lesson({ identity: "promoted", scopeKey: "project:frontend", promotedFrom: "project:frontend", promotionId: "p1" }), lesson({ identity: "old", current: false })],
+  });
+  assert.deepEqual(withLessons.taskContext.filter((item) => item.kind === "lesson").map((item) => item.id), ["lesson:slug-rule@1", "lesson:promoted@1"]);
+  assert.deepEqual(withLessons.rejected.map((item) => item.reason), ["lesson belongs to another scope", "lesson is not verified", "lesson is not current"]);
+
+  // Authorization runs before ranking: denied items are neither ranked nor named.
+  const denyArticles = (item) => item.path !== "src/articles.mjs" && item.scopeKey !== "project:secret";
+  const authorized = assembleContext({ ...base, pinned: ["slugify"], authorize: denyArticles, lessons: [lesson({ identity: "secret", scopeKey: "project:secret" })] });
+  assert.ok(!JSON.stringify(authorized).includes("src/articles.mjs"));
+  assert.ok(!JSON.stringify(authorized).includes("secret"));
+  assert.equal(authorized.deniedCount, 3, "two article chunks and one lesson");
+  assert.throws(() => assembleContext({ ...base, authorize: undefined }), /authorize/);
+
+  // Independent reviewers get raw evidence, never persuasive summaries or verdicts.
+  const artifacts = [
+    { id: "log-1", kind: "check-log", sha256: "a".repeat(64), text: "4 passed" },
+    { id: "sum-1", kind: "summary", text: "The slug logic is fine.", references: [index.chunks[1].id] },
+    { id: "verdict-1", kind: "review-verdict", text: "approve" },
+  ];
+  const forReviewer = assembleContext({ ...base, role: "review", artifacts });
+  assert.deepEqual(forReviewer.temporary.map((item) => item.id), ["log-1"]);
+  assert.deepEqual(forReviewer.rejected.map((item) => item.id), ["artifact:sum-1", "artifact:verdict-1"]);
+  const forWorker = assembleContext({ ...base, artifacts: [artifacts[0], artifacts[1], { id: "sum-stale", kind: "summary", text: "old", references: ["src/slug.mjs#L1-L1@000000000000"] }] });
+  assert.deepEqual(forWorker.temporary.map((item) => item.id), ["log-1", "sum-1"]);
+  assert.match(forWorker.rejected.find((item) => item.id === "artifact:sum-stale").reason, /stale or missing/);
+
+  // The stable prefix digest does not depend on the query or on fragment order.
+  assert.equal(assembleContext({ ...base, query: "something else", mandatory: [...mandatory].reverse() }).stablePrefix.digest, ready.stablePrefix.digest);
+
+  // Shared retrieval cache: raw ids only; every hit is re-authorized; a denial is a miss.
+  const cache = createRetrievalCache();
+  const key = { scopeKey, tree, indexDigest: index.digest, query: base.query };
+  const ids = ready.taskContext.filter((item) => item.kind === "source").map((item) => item.id);
+  cache.put(key, { ids });
+  const resolve = (id) => index.chunks.find((chunk) => chunk.id === id) ?? null;
+  assert.equal(cache.get(key, { authorize: allowAll, resolve }).length, ids.length);
+  assert.equal(cache.get(key, { authorize: denyArticles, resolve }), null);
+  assert.equal(cache.get({ ...key, scopeKey: "project:lab-backend|trial:t2" }, { authorize: allowAll, resolve }), null, "another scope never hits");
+  assert.equal(cache.get({ ...key, tree: staleTree }, { authorize: allowAll, resolve }), null);
+  assert.throws(() => cache.put(key, { kind: "summary", ids }), /not a shareable raw/);
+
+  assert.equal(estimateTokens("abcdefghi"), 3, "a conservative chars/4 estimate, rounded up");
+  assert.ok(ready.usage.estimatedTokens <= ready.usage.budgetTokens);
+
+  // Host capabilities and cache economics are reported only as measured.
+  assert.deepEqual(cacheReport({ host: "opencode", prefixDigest: ready.stablePrefix.digest, usage: { inputTokens: 900 } }), { host: "opencode", prefixDigest: ready.stablePrefix.digest, promptCaching: "unknown", separatesPrefix: false, measured: false, cachedTokens: null, inputTokens: 900, claim: "no cache measurement reported; savings unknown" });
+  assert.equal(cacheReport({ host: "do-transport", capabilities: { promptCaching: "provider", separatesPrefix: true }, usage: { inputTokens: 900, cachedTokens: 600 }, prefixDigest: "d" }).claim, "600 cached input tokens reported by the provider");
+
+  // Activation needs measured end-to-end value, not a smaller prompt.
+  const arm = { cases: 12, successes: 10, criticalOmissions: 1, costUsd: 1.0, latencyMs: 1000, promptTokens: 9000 };
+  assert.deepEqual(contextActivationDecision({ baseline: arm, candidate: { ...arm, promptTokens: 3000 } }), { activate: false, reasons: ["no measured end-to-end gain (prompt-size reduction alone does not count)"] });
+  assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.6 } }).activate, true);
+  assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, criticalOmissions: 2 } }).reasons.join(), /critical omissions rose/);
+  assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, successes: 9 } }).reasons.join(), /task success fell/);
+  assert.match(contextActivationDecision({ baseline: { ...arm, cases: 4 }, candidate: { ...arm, cases: 4, costUsd: 0.5 } }).reasons.join(), /frozen cases/);
+  console.log("context assembly fixtures passed (synthetic repo; no model calls, no live cache measurement)");
+} finally {
+  fs.rmSync(repo, { recursive: true, force: true });
+}
