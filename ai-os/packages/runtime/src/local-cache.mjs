@@ -1,12 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
+import { OUTBOX_OPERATION_ROLES, OUTBOX_OPERATIONS } from "./continuity-operations.mjs";
+
+export { OUTBOX_OPERATION_ROLES, OUTBOX_OPERATIONS } from "./continuity-operations.mjs";
 
 // Per-host SQLite cache and outbox (S06b). It is rebuildable and never an
 // authority: ownership (create/assign/claim/enter) needs the live shared service,
 // cached reads are keyed by the requesting scope and purged on revocation, and the
 // outbox only replays already-authorized completion/evidence writes whose service
 // handler is idempotent by key, so a lost response can be replayed without duplicates.
-
-export const OUTBOX_OPERATIONS = Object.freeze(["finalizeAttempt", "captureLesson"]);
 
 export class OfflineRefusal extends Error {
   constructor(operation) {
@@ -36,6 +37,7 @@ export function openLocalCache(file, { writer = null } = {}) {
     // Ownership (create/assign/claim/enter) and non-idempotent writes never queue.
     if (!OUTBOX_OPERATIONS.includes(operation)) throw new OfflineRefusal(operation);
     if (!writerKey) throw new Error("open the cache with a writer principal to queue writes");
+    if (OUTBOX_OPERATION_ROLES[operation] !== writer.role) throw new Error(`${operation} requires a ${OUTBOX_OPERATION_ROLES[operation]} writer principal`);
     const key = args.idempotencyKey;
     if (!key) throw new Error(`${operation} needs an idempotency key to be replay-safe`);
     const existing = db.prepare("SELECT * FROM outbox WHERE idempotency_key = ?").get(key);

@@ -17,74 +17,70 @@ const failure = (code) => Object.assign(new Error(code), { code });
 try {
   // --- Outbox: ownership never queues; replay is ordered, once, and conflict-aware.
   {
-    const cache = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "worker@machine-1", role: "worker" } });
+    const cache = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "coord@machine-1", role: "coordinator" } });
     assert.deepEqual([...OUTBOX_OPERATIONS], ["finalizeAttempt", "captureLesson"]);
     // An outage cannot produce a locally self-authorized worker: claims and entries refuse.
     for (const operation of ["createTask", "assignTask", "claimTask", "markEntered", "reopenForRepair", "recordReview", "recordArtifact"]) {
       assert.throws(() => cache.enqueue(operation, { idempotencyKey: `k-${operation}` }), (error) => error instanceof OfflineRefusal && error.code === "requires-online", operation);
     }
-    assert.throws(() => cache.enqueue("finalizeAttempt", { attemptId: "a" }), /idempotency key/);
-    assert.deepEqual(cache.enqueue("finalizeAttempt", { attemptId: "a1", idempotencyKey: "f1" }), { queued: true, seq: 1 });
-    assert.deepEqual(cache.enqueue("finalizeAttempt", { attemptId: "a1", idempotencyKey: "f1" }), { queued: false, seq: 1 });
-    assert.throws(() => cache.enqueue("finalizeAttempt", { attemptId: "other", idempotencyKey: "f1" }), /different content/);
-    cache.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" });
+    assert.throws(() => cache.enqueue("finalizeAttempt", { attemptId: "a" }), /worker writer principal/);
+    assert.deepEqual(cache.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" }), { queued: true, seq: 1 });
+    assert.deepEqual(cache.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" }), { queued: false, seq: 1 });
+    assert.throws(() => cache.enqueue("captureLesson", { identity: "other", idempotencyKey: "l1" }), /different content/);
     cache.enqueue("captureLesson", { identity: "lesson-y", idempotencyKey: "l2" });
 
     const calls = [];
     let mode = "down";
-    const asWorker = (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: client[operation] });
+    const asCoordinator = (operation) => ({ subject: "coord@machine-1", role: "coordinator", invoke: client[operation] });
     const client = {
-      principalFor: asWorker,
-      finalizeAttempt: async (args) => {
-        calls.push(args.idempotencyKey);
-        if (mode === "down") throw failure("unavailable");
-        return { accepted: true };
-      },
+      principalFor: asCoordinator,
       captureLesson: async (args) => {
         calls.push(args.idempotencyKey);
-        if (args.identity === "lesson-x" && mode === "conflict") throw failure("stale-revision");
-        return { lessonId: args.identity };
+        if (mode === "down") throw failure("unavailable");
+        if (mode === "conflict" && args.identity === "lesson-x") throw failure("stale-revision");
+        return { accepted: true };
       },
     };
     // Still down: nothing is accepted and nothing later is replayed ahead of the first item.
-    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 3 });
-    assert.deepEqual(calls, ["f1"]);
+    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 2 });
+    assert.deepEqual(calls, ["l1"]);
     // A conflict stops replay and exposes it; later items wait.
     mode = "conflict";
     const conflicted = await cache.replay(client);
-    assert.equal(conflicted.accepted, 1);
-    assert.deepEqual(conflicted.conflicts, [{ seq: 2, operation: "captureLesson", code: "stale-revision" }]);
+    assert.equal(conflicted.accepted, 0);
+    assert.deepEqual(conflicted.conflicts, [{ seq: 1, operation: "captureLesson", code: "stale-revision" }]);
     assert.equal(conflicted.pending, 1);
     // Unresolved conflicts keep blocking replay.
     const before = calls.length;
     assert.equal((await cache.replay(client)).conflicts.length, 1);
     assert.equal(calls.length, before, "nothing is sent while a conflict is open");
     const offlineWithConflict = { principalFor: async () => { throw failure("unavailable"); }, captureLesson: async () => assert.fail("offline identity must not send") };
-    assert.deepEqual(await cache.replay(offlineWithConflict), { accepted: 0, quarantined: 0, conflicts: [{ seq: 2, operation: "captureLesson", code: "stale-revision" }], pending: 1 });
-    assert.throws(() => cache.resolveConflict(1, "drop"), /not in conflict/);
-    assert.throws(() => cache.resolveConflict(2, "ignore"), /drop or retry/);
-    cache.resolveConflict(2, "drop");
+    assert.deepEqual(await cache.replay(offlineWithConflict), { accepted: 0, quarantined: 0, conflicts: [{ seq: 1, operation: "captureLesson", code: "stale-revision" }], pending: 1 });
+    assert.throws(() => cache.resolveConflict(2, "drop"), /not in conflict/);
+    assert.throws(() => cache.resolveConflict(1, "ignore"), /drop or retry/);
+    cache.resolveConflict(1, "drop");
+    mode = "up";
     assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
-    assert.deepEqual(cache.outbox().map((item) => item.state), ["accepted", "dropped", "accepted"]);
-    assert.equal(cache.outbox().length, 3);
+    assert.deepEqual(cache.outbox().map((item) => item.state), ["dropped", "accepted"]);
+    assert.equal(cache.outbox().length, 2);
     // A handle for another principal on the same host never sends this worker's writes.
-    const other = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "coord@machine-1", role: "coordinator" } });
+    const other = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "other@machine-1", role: "coordinator" } });
     assert.deepEqual(await other.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
     assert.throws(() => other.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" }), /different content/, "an idempotency key cannot be taken over by another principal");
-    assert.throws(() => other.resolveConflict(2, "retry"), /not in conflict/);
+    assert.throws(() => other.resolveConflict(1, "retry"), /not in conflict/);
     other.close();
     assert.throws(() => openLocalCache(path.join(dir, "anon.db")).enqueue("captureLesson", { idempotencyKey: "a" }), /writer principal/);
     // A client that cannot perform a queued operation replays nothing.
     cache.enqueue("captureLesson", { identity: "lesson-z", idempotencyKey: "l3" });
-    await assert.rejects(cache.replay({ principalFor: asWorker, finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
+    await assert.rejects(cache.replay({ principalFor: asCoordinator, finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
     // A client that would send the write as someone else (or will not say) replays nothing.
-    await assert.rejects(cache.replay({ ...client, principalFor: (operation) => ({ subject: "coord@machine-1", role: "coordinator", invoke: client[operation] }) }), /would send captureLesson as coordinator:coord@machine-1, not worker:worker@machine-1/);
+    await assert.rejects(cache.replay({ ...client, principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: client[operation] }) }), /would send captureLesson as worker:worker@machine-1, not coordinator:coord@machine-1/);
     await assert.rejects(cache.replay({ ...client, principalFor: undefined }), /undeclared principal/);
     assert.equal(cache.outbox().at(-1).state, "pending");
     // A queued lesson that lost to newer shared evidence is a conflict, not accepted.
-    const staleClient = { principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: staleClient[operation] }), captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
-    assert.deepEqual((await cache.replay(staleClient)).conflicts, [{ seq: 4, operation: "captureLesson", code: "stale-kept-as-history" }]);
-    cache.resolveConflict(4, "drop");
+    const staleClient = { principalFor: (operation) => ({ subject: "coord@machine-1", role: "coordinator", invoke: staleClient[operation] }), captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
+    assert.deepEqual((await cache.replay(staleClient)).conflicts, [{ seq: 3, operation: "captureLesson", code: "stale-kept-as-history" }]);
+    cache.resolveConflict(3, "drop");
     // Accepted items are never replayed again.
     const settled = calls.length;
     await cache.replay(client);
@@ -112,6 +108,10 @@ try {
     assert.deepEqual(await bound.replay(boundClient), { accepted: 2, quarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(boundCalls, [["A", "bound-1"], ["A", "bound-2"]]);
     bound.close();
+
+    const workerOnly = openLocalCache(path.join(dir, "worker-role.db"), { writer: { subject: "worker@machine-1", role: "worker" } });
+    assert.throws(() => workerOnly.enqueue("captureLesson", { idempotencyKey: "wrong-role" }), /requires a coordinator writer principal/);
+    workerOnly.close();
 
     const offline = openLocalCache(path.join(dir, "offline-identity.db"), { writer: { subject: "coord", role: "coordinator" } });
     offline.enqueue("captureLesson", { idempotencyKey: "offline-1" });
@@ -172,10 +172,9 @@ try {
     try {
       let coordinatorToken = "c";
       const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => coordinatorToken, workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true, subjects: { coordinator: "coord", worker: "worker" } });
-      // A worker-stamped lesson would go out under the coordinator token: refused.
+      // A worker cache cannot queue a coordinator-only lesson at all.
       const workerCache = openLocalCache(path.join(dir, "adapter-worker.db"), { writer: { subject: "worker", role: "worker" } });
-      workerCache.enqueue("captureLesson", { scope, identity: "lesson-wrong-sender", status: "unverified", content: {}, evidence: {}, applicability: { paths: ["a"] }, evidenceAt: 1, idempotencyKey: "cap-wrong" });
-      await assert.rejects(workerCache.replay(state), /would send captureLesson as coordinator:coord/);
+      assert.throws(() => workerCache.enqueue("captureLesson", { scope, identity: "lesson-wrong-sender", status: "unverified", content: {}, evidence: {}, applicability: { paths: ["a"] }, evidenceAt: 1, idempotencyKey: "cap-wrong" }), /requires a coordinator writer principal/);
       workerCache.close();
       const cache = openLocalCache(path.join(dir, "adapter.db"), { writer: { subject: "coord", role: "coordinator" } });
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
