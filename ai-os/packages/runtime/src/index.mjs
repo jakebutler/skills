@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+export * from "./access.mjs";
 export * from "./binding.mjs";
+export * from "./hosts.mjs";
 export * from "./protocol.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

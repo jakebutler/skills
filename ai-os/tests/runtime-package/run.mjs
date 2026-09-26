@@ -5,12 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import { packRuntime } from "../../scripts/pack-runtime.mjs";
 import {
+  artifactIntegrity,
   BINDING_FILE,
+  BINDING_KEY,
   bindProject,
   checkCompatibility,
   CLIENT_PROTOCOL_VERSION,
+  CONFIG_SCHEMA_VERSION,
   evidenceIsCurrent,
   readBinding,
+  SUPPORTED_BACKEND_API,
   validatePin,
   verifyBinding,
 } from "../../packages/runtime/src/index.mjs";
@@ -22,6 +26,10 @@ const backendContract = JSON.parse(
 
 // Protocol compatibility matrix.
 assert.deepEqual(checkCompatibility(backendContract), { ok: true, code: "compatible" });
+assert.ok(
+  SUPPORTED_BACKEND_API.min <= backendContract.apiVersion && backendContract.apiVersion <= SUPPORTED_BACKEND_API.max,
+  "the in-repo backend contract is inside the runtime's supported API range",
+);
 const client = (protocolVersion) => ({ protocolVersion, supportedBackendApi: { min: 1, max: 1 } });
 assert.equal(checkCompatibility(backendContract, client(0)).code, "client-too-old");
 assert.equal(checkCompatibility(backendContract, client(2)).code, "backend-too-old");
@@ -55,6 +63,7 @@ try {
   assert.ok(fs.existsSync(path.join(outDir, `${pin.artifact}.pin.json`)));
   assert.ok(!fs.existsSync(path.join(workspace, "packages/runtime/build-identity.json")), "pack leaves no identity file in source");
   assert.deepEqual(validatePin(pin), []);
+  assert.equal(artifactIntegrity(artifactPath), pin.integrity);
   assert.equal(pin.protocolVersion, CLIENT_PROTOCOL_VERSION);
   for (const file of files) {
     assert.match(file, /^(package\.json|build-identity\.json|README\.md|bin\/[^/]+\.mjs|src\/[^/]+\.mjs)$/, `unexpected artifact file ${file}`);
@@ -84,6 +93,8 @@ try {
   assert.equal(bindProject(consumer, bindOptions).changed, false, "re-binding the same pin is a no-op");
   const written = JSON.parse(fs.readFileSync(path.join(consumer, BINDING_FILE), "utf8"));
   for (const [key, value] of Object.entries(productConfig)) assert.deepEqual(written[key], value, `product key ${key} preserved`);
+  assert.equal(written[BINDING_KEY].configSchemaVersion, CONFIG_SCHEMA_VERSION);
+  assert.equal(written[BINDING_KEY].projectId, "lab-consumer-fixture");
   assert.throws(() => bindProject(consumer, { ...bindOptions, projectId: "renamed" }), /explicit identity migration/);
   assert.throws(() => bindProject(consumer, { ...bindOptions, pin: { ...pin, dirty: true }, allowDirty: false }), /uncommitted build/);
   assert.throws(() => bindProject(consumer, { ...bindOptions, pin: { ...pin, artifact: "/Users/me/x.tgz" } }), /portable artifact/);
