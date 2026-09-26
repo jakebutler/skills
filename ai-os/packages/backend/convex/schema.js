@@ -21,6 +21,7 @@ export default defineSchema({
     scopeKey: v.string(),
     roles: v.array(v.string()),
     revoked: v.boolean(),
+    mergedInto: v.optional(v.string()),
     at: v.number(),
   }).index("by_subject_scope", ["subject", "scopeKey"]),
   tasks: defineTable({

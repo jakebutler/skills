@@ -91,8 +91,13 @@ const grantsMigration = await migrateAll("grants", 2);
 assert.equal(grantsMigration.merged, 1, "the legacy grant merges into the v2 grant");
 const merged = await run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker"));
 assert.deepEqual([...merged.grant.roles].sort(), ["coordinator", "worker"]);
+// A tombstone from an older key version is still recognized by a later migration.
+await run(async (tx) => {
+  for (const grant of await tx.query("grants").collect()) if (grant.mergedInto) await tx.patch(grant._id, { scopeKey: `v1-format-key#merged:${grant._id}` });
+});
 const rerun = await migrateAll("grants", 50);
-assert.deepEqual([rerun.changed, rerun.merged], [0, 0], "reruns skip tombstones and are idempotent");
+assert.deepEqual([rerun.changed, rerun.merged], [0, 0], "reruns skip tombstones (of any key version) and are idempotent");
+await run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker"));
 
 // A revocation on the newer grant survives merging an active legacy grant.
 const revokedSubject = { subject: "revoked@m" };

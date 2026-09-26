@@ -71,6 +71,8 @@ const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "de
 // recomputed from each record's stored scope. A grant that would collide with a
 // grant already issued under the new key is merged into it (never lifting a
 // revocation) and left as an exact-form tombstone.
+// Tombstones carry an explicit mergedInto field, so every future key version
+// recognizes them regardless of how their key was formatted.
 const tombstoneKey = (record) => `${scopeKey(record.scope)}#merged:${record._id}`;
 
 export async function migrateScopeKeys(db, { table, cursor = null, limit = 100, maxBytes = 4 * 1024 * 1024, now }) {
@@ -81,7 +83,7 @@ export async function migrateScopeKeys(db, { table, cursor = null, limit = 100, 
   let changed = 0;
   let merged = 0;
   for (const record of page.page) {
-    if (table === "grants" && record.scopeKey === tombstoneKey(record)) continue;
+    if (table === "grants" && record.mergedInto) continue;
     const key = scopeKey(record.scope);
     if (record.scopeKey === key) continue;
     if (table === "grants") {
@@ -93,7 +95,7 @@ export async function migrateScopeKeys(db, { table, cursor = null, limit = 100, 
         if (!existing.revoked && !record.revoked) {
           await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...record.roles])] });
         }
-        await db.patch(record._id, { revoked: true, scopeKey: tombstoneKey(record) });
+        await db.patch(record._id, { revoked: true, scopeKey: tombstoneKey(record), mergedInto: existing._id });
         merged += 1;
         continue;
       }
