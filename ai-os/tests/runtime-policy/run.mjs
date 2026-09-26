@@ -55,6 +55,9 @@ assert.equal(selfReported.verified, false);
 assert.equal(selfReported.family, UNKNOWN_FAMILY);
 assert.match(selfReported.unverifiedReason, /self-description/);
 assert.ok(IDENTITY_EVIDENCE_SOURCES.includes("host-session-header"));
+const originless = observeIdentity({ observedModel: "glm-5.3", evidenceSource: "provider-response" });
+assert.equal(originless.verified, false);
+assert.match(originless.unverifiedReason, /host or provider origin/);
 
 // H01: two observed Codex models inherit coordination with no backbone constant.
 const codexA = observeIdentity({ host: "codex", sessionId: "s-1", observedModel: "gpt-6-sol", provider: "openai", evidenceSource: "host-session-header" });
@@ -104,6 +107,18 @@ assert.match(
 // A reviewer who contributes incorporated code becomes an author and loses eligibility.
 recordAuthor(provenance, { attemptId: "r-1-fix", identity: id({ observedModel: "kimi-k3" }), role: "review" });
 assert.equal(reviewEligibility(provenance, id({ observedModel: "kimi-k3", sessionId: "r-3" })).eligible, false);
+assert.match(checkWriter(provenance, id({ observedModel: "deepseek-v4.1-flash" })).reasons[0], /became an author/);
+assert.match(reviewEligibility(provenance, id({ observedModel: "deepseek-v4.1-flash" })).blockers.join(), /reserve a new outside family/);
+// The stale reservation is replaced by another eligible family instead of deadlocking.
+assert.deepEqual(reserveReviewerFamily(provenance, ["moonshot-kimi", "deepseek"]), { ok: true, family: "deepseek" });
+assert.equal(provenance.reservationHistory[0].family, "moonshot-kimi");
+assert.deepEqual(reviewEligibility(provenance, id({ observedModel: "deepseek-v4.1-flash", sessionId: "r-4" })), { eligible: true });
+for (const purpose of ["construction", "produced-app-runtime", "made-up"]) {
+  assert.match(
+    reviewEligibility(provenance, id({ observedModel: "deepseek-v4.1-flash" }), { purpose }).blockers.join(),
+    /only participant review counts/,
+  );
+}
 
 // Unknown coordinator/author identity blocks independence and reservation.
 const unknownTask = createProvenance("task-2");
@@ -131,6 +146,9 @@ rejects(codexDo, "read", doRoute("glm-5.3", { purpose: "evaluator" }), /evaluato
 rejects(codexDo, "read", doRoute("glm-5.3", { purpose: "construction" }), /construction tooling/);
 rejects(codexDo, "read", { ...doRoute("glm-5.3"), identity: observeIdentity({ host: "opencode", observedModel: "glm-5.3" }) }, /unverified/);
 assert.ok(PURPOSES.includes("produced-app-runtime"));
+rejects(codexDo, "implement", doRoute("glm-5.3", { purpose: "produced-app-runtime" }), /requires participant purpose/);
+rejects(codexDo, "review", { ...doRoute("glm-5.3"), identity: id({ observedModel: "glm-5.3", provider: "openrouter" }) }, /observed provider openrouter/);
+rejects(codexDo, "implement", { ...doRoute("glm-5.3"), identity: id({ observedModel: "glm-5.3", host: "codex" }) }, /observed host codex/);
 
 // Strict profile: DO/OpenCode coordinator and verified published weights throughout.
 assert.match(checkCoordinator(strict, codexA).reasons.join(), /OpenCode coordinator/);
@@ -156,6 +174,10 @@ assert.ok(migration.notes.some((note) => /optional-review setting ignored/.test(
 assert.equal(migrateLegacyConfig(codexDo).migrated, false);
 assert.throws(() => migrateLegacyConfig({ policyVersion: 99 }), /no migration/);
 assert.match(validatePolicy({ ...codexDo, fixedModelId: "gpt-6-sol" }).join(), /inherited from the session/);
+const incomplete = validatePolicy({ policyVersion: 1, profile: "codex-do" }).join();
+assert.match(incomplete, /delegatedProvider is required/);
+assert.match(incomplete, /approvedDelegatedFamilies must be an array/);
+assert.match(incomplete, /excludedDelegatedFamilies must be an array/);
 assert.match(validatePolicy({ ...codexDo, approvedDelegatedFamilies: ["openai"] }).join(), /both approved and excluded/);
 
 console.log("runtime policy fixtures passed");

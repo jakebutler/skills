@@ -59,7 +59,9 @@ export function observeIdentity({
   lineage,
   openWeights = null,
 }) {
-  const verified = Boolean(observedModel) && IDENTITY_EVIDENCE_SOURCES.includes(evidenceSource);
+  // Verified only when the evidence ties the model to a concrete host and provider.
+  const verified =
+    Boolean(observedModel) && Boolean(host) && Boolean(provider) && IDENTITY_EVIDENCE_SOURCES.includes(evidenceSource);
   const resolved = verified
     ? resolveFamily(observedModel, { lineage })
     : { family: UNKNOWN_FAMILY, families: [UNKNOWN_FAMILY], lineage: "unknown" };
@@ -77,6 +79,15 @@ export function observeIdentity({
     lineage: resolved.lineage,
     // { verified: boolean, evidence: string } — published weights, needed by strict profiles.
     openWeights: openWeights?.verified === true && openWeights.evidence ? openWeights : { verified: false, evidence: null },
-    ...(verified ? {} : { unverifiedReason: evidenceSource === "self-report" ? "model self-description is not identity evidence" : "no accepted identity evidence" }),
+    ...(verified
+      ? {}
+      : {
+          unverifiedReason:
+            evidenceSource === "self-report"
+              ? "model self-description is not identity evidence"
+              : !host || !provider
+                ? "identity evidence lacks host or provider origin"
+                : "no accepted identity evidence",
+        }),
   };
 }

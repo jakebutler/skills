@@ -22,6 +22,10 @@ export function validatePolicy(policy) {
   const errors = [];
   if (policy.policyVersion !== POLICY_VERSION) errors.push(`policyVersion must be ${POLICY_VERSION}`);
   if (!PROFILES.includes(policy.profile)) errors.push(`unknown profile ${policy.profile}`);
+  if (typeof policy.delegatedProvider !== "string" || !policy.delegatedProvider) errors.push("delegatedProvider is required");
+  for (const key of ["approvedDelegatedFamilies", "excludedDelegatedFamilies"]) {
+    if (!Array.isArray(policy[key])) errors.push(`${key} must be an array`);
+  }
   for (const key of LEGACY_FIXED_COORDINATOR_KEYS) {
     if (Object.hasOwn(policy, key)) errors.push(`${key}: the coordinator is inherited from the session, not configured`);
   }
@@ -106,8 +110,14 @@ function independenceBlockers(provenance, identity) {
 
 // Reserve the required reviewer family before any writer is dispatched.
 export function reserveReviewerFamily(provenance, candidateFamilies, { plannedWriterFamilies = [] } = {}) {
-  if (provenance.reservedReviewerFamily) return { ok: true, family: provenance.reservedReviewerFamily };
   const relevant = relevantFamilies(provenance);
+  const reserved = provenance.reservedReviewerFamily;
+  if (reserved && !relevant.has(reserved)) return { ok: true, family: reserved };
+  if (reserved) {
+    // The reserved family became a coordinator or author; it can no longer review.
+    provenance.reservationHistory = [...(provenance.reservationHistory ?? []), { family: reserved, releasedBecause: "became-author-or-coordinator" }];
+    provenance.reservedReviewerFamily = null;
+  }
   if (relevant.has(UNKNOWN_FAMILY)) {
     return { ok: false, reason: "a coordinator or author family is unknown; no family can be shown independent" };
   }
@@ -122,8 +132,12 @@ export function reserveReviewerFamily(provenance, candidateFamilies, { plannedWr
 export function reviewEligibility(provenance, identity, { purpose = "participant" } = {}) {
   const blockers = [];
   if (purpose === "evaluator") blockers.push("evaluator grading is measurement, never required review coverage");
+  else if (purpose !== "participant") blockers.push(`only participant review counts as required coverage (got ${purpose})`);
   blockers.push(...independenceBlockers(provenance, identity));
-  if (provenance.reservedReviewerFamily && !identity.families.includes(provenance.reservedReviewerFamily)) {
+  const reserved = provenance.reservedReviewerFamily;
+  if (reserved && relevantFamilies(provenance).has(reserved)) {
+    blockers.push(`reserved family ${reserved} became an author; reserve a new outside family`);
+  } else if (reserved && !identity.families.includes(reserved)) {
     blockers.push(`reserved reviewer family is ${provenance.reservedReviewerFamily}`);
   }
   return blockers.length ? { eligible: false, blockers } : { eligible: true };
@@ -154,10 +168,13 @@ export function checkDelegatedRoute(policy, { role, route }) {
   if (!DELEGATED_ROLES.includes(role)) reasons.push(`unknown delegated role ${role}`);
   if (!PURPOSES.includes(route.purpose)) reasons.push(`unknown purpose ${route.purpose}`);
   if (route.purpose === "evaluator") reasons.push("evaluator routes cannot perform participant work");
-  if (route.purpose === "construction") reasons.push("construction tooling is not a delegated runtime route");
+  else if (route.purpose === "construction") reasons.push("construction tooling is not a delegated runtime route");
+  else if (route.purpose !== "participant") reasons.push(`delegated work requires participant purpose (got ${route.purpose})`);
   if (route.provider !== policy.delegatedProvider) reasons.push(`delegated model work must use ${policy.delegatedProvider}`);
   if (route.host === "codex") reasons.push("no Codex subagents or extra OpenAI workers for delegated work");
   if (!identity.verified) reasons.push("route model identity is unverified");
+  if (identity.provider !== route.provider) reasons.push(`observed provider ${identity.provider} does not match route provider ${route.provider}`);
+  if (identity.host !== route.host) reasons.push(`observed host ${identity.host} does not match route host ${route.host}`);
   for (const family of identity.families) {
     if (policy.excludedDelegatedFamilies.includes(family)) reasons.push(`family ${family} is excluded from delegated work`);
     else if (!policy.approvedDelegatedFamilies.includes(family)) reasons.push(`family ${family} is not approved for delegated work`);
@@ -171,6 +188,9 @@ export function checkDelegatedRoute(policy, { role, route }) {
 // Writers may not consume the reserved reviewer family.
 export function checkWriter(provenance, identity) {
   const reserved = provenance.reservedReviewerFamily;
+  if (reserved && relevantFamilies(provenance).has(reserved)) {
+    return { ok: false, reasons: [`reserved family ${reserved} became an author; reserve a new outside family first`] };
+  }
   if (!reserved) return { ok: false, reasons: ["reserve an outside reviewer family before dispatching writers"] };
   if (identity.families.includes(reserved)) {
     return { ok: false, reasons: [`writer family ${reserved} is reserved for the required review`] };
