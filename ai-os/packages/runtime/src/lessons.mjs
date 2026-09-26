@@ -43,7 +43,12 @@ export function groundLesson(candidate, { repoRoot, currentTree }) {
   const distinct = [...new Map(checks.map((check) => [`${check.command}|${check.headTree}`, check])).values()];
   const passing = distinct.filter((check) => check.exitCode === 0 && Number(check.tests) > 0 && check.headTree === currentTree);
   if (!passing.length) reasons.push("no passing check with collected tests on the current tree");
-  if (checks.some((check) => check.exitCode !== 0 && check.headTree === currentTree)) reasons.push("a relevant check fails on the current tree");
+  // Same rule as the service's persistence check: a failure on the current tree, on
+  // an unnamed tree, or on any tree that also has a passing run disqualifies.
+  const passedTrees = new Set(checks.filter((check) => check.exitCode === 0 && Number(check.tests) > 0).map((check) => check.headTree));
+  if (checks.some((check) => check.exitCode !== 0 && (check.headTree === currentTree || !/^[0-9a-f]{40}$/.test(check.headTree ?? "") || passedTrees.has(check.headTree)))) {
+    reasons.push("a relevant check fails on the current tree or on another passing tree");
+  }
   // A universal claim needs more than one narrow check behind it.
   if (UNIVERSAL.test(candidate.guidance ?? "") && passing.length < 2) reasons.push("universal claim supported by a single narrow check");
   // Persist `evidence`: it names the tree this verdict was grounded against, which the

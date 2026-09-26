@@ -222,6 +222,12 @@ assert.equal(noTree.status, "unverified");
 const treeB = "b".repeat(40);
 const hidden = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-hidden-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [check, { ...check, headTree: treeB }, { ...check, headTree: treeB, exitCode: 1 }] }, applicability: { paths: ["src/u.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hidden", now }));
 assert.equal(hidden.status, "unverified");
+// The runtime verdict and the persisted status agree (round trip), including this case.
+const mixed = { ...candidate, evidence: { ...candidate.evidence, checks: [check, { ...check, headTree: treeB }, { ...check, headTree: treeB, exitCode: 1 }] } };
+assert.equal(groundLesson(mixed, { repoRoot: repo, currentTree: tree }).kind, "unverified");
+const verdict = groundLesson(candidate, { repoRoot: repo, currentTree: tree });
+const roundTrip = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-round-trip", status: verdict.kind, content: { guidance: "g" }, evidence: verdict.evidence, applicability: { paths: ["src/t.ts"] }, evidenceAt: 100, idempotencyKey: "cap-round", now }));
+assert.equal(roundTrip.status, "verified");
 // A row captured before evidenceHash existed is still recognized as a duplicate.
 await run((tx) => tx.patch(historical.lessonId, { evidenceHash: undefined }));
 const legacyReplay = await run((tx) => captureLesson(tx, coordinator, { scope: backend, identity: "lesson-historical-failure", status: "verified", content: { guidance: "g" }, evidence: { ...candidate.evidence, checks: [olderFailure, check] }, applicability: { paths: ["src/y.ts"] }, evidenceAt: 100, idempotencyKey: "cap-hist-2", now }));
