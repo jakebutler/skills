@@ -18,7 +18,8 @@ export const TEST_ENVELOPE_LIMITS = Object.freeze({ calls: 10, retries: 3, repai
 
 const GLOBAL_BLOCKERS = new Set(["closed", "expired", "unreconciled", "limit", "wrong-task", "stale-fence"]);
 const FUNDING_FOR_PURPOSE = { participant: "downstream-do", "produced-app-runtime": "produced-app", evaluator: "grader", construction: "construction-subscription" };
-const SETTLED_STATES = new Set(["success", "failure", "settled-usage-unknown", "released", "reconciled-completed", "reconciled-not-run"]);
+// A fallback may only follow an attempt that actually failed or verifiably did not run.
+const FAILED_STATES = new Set(["failure", "reconciled-not-run"]);
 
 export class DispatchDenied extends Error {
   constructor(code, reasons) {
@@ -119,9 +120,10 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     if (reasons.length) return { code: "policy", reasons };
     if (unresolvedUncertain(taskId).length) return { code: "unreconciled", reasons: ["an earlier attempt has uncertain effects; reconcile before new work"] };
     if (inFlight(taskId).length) return { code: "unreconciled", reasons: ["an attempt on this task is still running; settle it first"] };
-    // Counters come from history, not from the caller: any prior attempt on this
-    // task makes the next one a retry unless it is an explicit repair.
-    const prior = taskPermits(taskId).filter((item) => item.state !== "released").length;
+    // Counters come from history, not from the caller: a repeated attempt in the
+    // same role is a retry unless it is an explicit repair. A first review after
+    // implementation is not a retry.
+    const prior = taskPermits(taskId).filter((item) => item.state !== "released" && item.role === role).length;
     const need = {
       ...Object.fromEntries(ESTIMATE_KEYS.map((key) => [key, estimate[key] ?? 0])),
       calls: 1,
@@ -163,7 +165,13 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
   function enter(id) {
     const found = get(id);
     if (found.state !== "reserved") throw new Error(`permit ${id} is ${found.state}`);
-    const blocked = closed ? ["closed", "coordinator closed before launch"] : now() >= frozenEnvelope.expiresAt ? ["expired", "envelope expired before launch"] : null;
+    const running = inFlight(found.taskId).length ? ["unreconciled", "another attempt on this task is already running"] : null;
+    const uncertain = unresolvedUncertain(found.taskId).length ? ["unreconciled", "an attempt on this task has uncertain effects"] : null;
+    const blocked = closed
+      ? ["closed", "coordinator closed before launch"]
+      : now() >= frozenEnvelope.expiresAt
+        ? ["expired", "envelope expired before launch"]
+        : running ?? uncertain;
     if (blocked) {
       charge(found.reserved, -1);
       found.state = "released";
@@ -235,9 +243,12 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     }
     const failed = failedPermitId ? permits.get(failedPermitId) : null;
     if (!failed || failed.taskId !== request.taskId) return { ok: false, code: "invalid-request", reasons: ["fallback must name the failed permit of this task"] };
-    // The failed call's effects must be known before anything else runs.
-    if (!SETTLED_STATES.has(failed.state) || failed.state === "reconciled-completed") {
+    // The named attempt must have actually failed (or verifiably not run).
+    if (["entered", "uncertain", "reconciled-completed"].includes(failed.state)) {
       return { ok: false, code: "unreconciled", reasons: [`failed attempt is ${failed.state}; reconcile its effects before fallback`] };
+    }
+    if (!FAILED_STATES.has(failed.state)) {
+      return { ok: false, code: "invalid-request", reasons: [`permit ${failed.id} is ${failed.state}, not a failed attempt`] };
     }
     const blocked = [];
     for (const route of candidates) {

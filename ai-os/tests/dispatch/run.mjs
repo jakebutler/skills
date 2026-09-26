@@ -245,6 +245,26 @@ assert.throws(() => createDispatcher({ policy, provenance: createProvenance("t")
   denied(() => dispatcher.permit(request(glm, { kind: "sideways" })), "invalid-request");
 }
 
+// Entry re-checks one-live-attempt-per-task; a first review is not a retry;
+// fallback needs an actually failed permit.
+{
+  const { dispatcher, request } = setup({ limits: { ...TEST_ENVELOPE_LIMITS, retries: 0 } });
+  const first = dispatcher.permit(request(glm));
+  const reviewFirst = dispatcher.permit(request(makeRoute("kimi-k3", { role: "review" }), { role: "review" }));
+  assert.equal(dispatcher.usage().retries, 0, "a first review after implementation is not a retry");
+  dispatcher.enter(first.id);
+  denied(() => dispatcher.enter(reviewFirst.id), "unreconciled");
+  dispatcher.settle(first.id, { outcome: "success", usage: { tokens: 10, credits: 0.1 } });
+  assert.equal(dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: first.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "invalid-request", "a successful permit is not a failure");
+  denied(() => dispatcher.permit(request(glm)), "limit");
+}
+{
+  const { dispatcher, request } = setup();
+  const never = dispatcher.permit(request(glm));
+  dispatcher.release(never.id);
+  assert.equal(dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: never.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "invalid-request", "a released permit is not a failure");
+}
+
 // Review permits require an independent reviewer.
 {
   const { dispatcher, request, provenance } = setup();
