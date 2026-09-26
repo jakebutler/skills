@@ -18,7 +18,7 @@ export class OfflineRefusal extends Error {
 export function openLocalCache(file) {
   const db = new DatabaseSync(file);
   db.exec(`
-    CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key));
+    CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
     CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);
   `);
 
@@ -39,6 +39,9 @@ export function openLocalCache(file) {
   // Replay in order. Accepted once (idempotency makes repeats safe); a conflict stops
   // replay for re-read; unknown outcomes stay pending for the next attempt.
   async function replay(client) {
+    for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending'").all().map((row) => row.operation))) {
+      if (typeof client[operation] !== "function") throw new Error(`replay client cannot ${operation}; nothing was replayed`);
+    }
     const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
     // An unresolved conflict blocks everything queued after it until it is resolved.
     const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' ORDER BY seq").all();
@@ -50,6 +53,13 @@ export function openLocalCache(file) {
     for (const item of db.prepare("SELECT * FROM outbox WHERE state = 'pending' ORDER BY seq").all()) {
       try {
         const result = await client[item.operation](JSON.parse(item.args));
+        // Newer shared evidence won while this lesson was queued: it was kept only as
+        // history, so the owner must re-read and resolve before anything later replays.
+        if (result?.outcome === "stale-kept-as-history") {
+          db.prepare("UPDATE outbox SET state = 'conflict', result = ?, error = ? WHERE seq = ?").run(JSON.stringify(result), "stale-kept-as-history: newer evidence is current", item.seq);
+          summary.conflicts.push({ seq: item.seq, operation: item.operation, code: "stale-kept-as-history" });
+          break;
+        }
         // A fenced finalization is kept by the service as quarantined evidence, not applied.
         const state = result?.accepted === false ? "quarantined" : "accepted";
         db.prepare("UPDATE outbox SET state = ?, result = ? WHERE seq = ?").run(state, JSON.stringify(result ?? null), item.seq);
@@ -68,13 +78,16 @@ export function openLocalCache(file) {
     return summary;
   }
 
-  // Online: fetch and cache under the requesting scope. Offline: serve only this
-  // scope's cached value, labelled stale. A forbidden online answer purges the scope.
-  async function read(key, scopeKey, fetcher, { online = true, now = Date.now(), sourceDigest = null } = {}) {
+  // Online: fetch and cache under the requesting scope and principal (subject + role).
+  // Offline: serve only what this same principal fetched in this scope, labelled
+  // stale. A forbidden online answer purges the scope.
+  async function read(key, scopeKey, fetcher, { principal, online = true, now = Date.now(), sourceDigest = null } = {}) {
+    if (!principal?.subject || !principal?.role) throw new Error("cached reads need the requesting principal's subject and role");
+    const who = `${principal.role}:${principal.subject}`;
     if (online) {
       try {
         const value = await fetcher();
-        db.prepare("INSERT OR REPLACE INTO reads (key, scope_key, value, source_digest, fetched_at) VALUES (?, ?, ?, ?, ?)").run(key, scopeKey, JSON.stringify(value), sourceDigest, now);
+        db.prepare("INSERT OR REPLACE INTO reads (key, scope_key, principal, value, source_digest, fetched_at) VALUES (?, ?, ?, ?, ?, ?)").run(key, scopeKey, who, JSON.stringify(value), sourceDigest, now);
         return { value, stale: false };
       } catch (error) {
         if (error.code === "forbidden" || error.code === "unauthenticated") {
@@ -84,7 +97,7 @@ export function openLocalCache(file) {
         if (!["unavailable", "outcome-unknown"].includes(error.code)) throw error;
       }
     }
-    const cached = db.prepare("SELECT * FROM reads WHERE key = ? AND scope_key = ?").get(key, scopeKey);
+    const cached = db.prepare("SELECT * FROM reads WHERE key = ? AND scope_key = ? AND principal = ?").get(key, scopeKey, who);
     if (!cached) return { value: null, stale: true, missing: true };
     return { value: JSON.parse(cached.value), stale: true, fetchedAt: cached.fetched_at, sourceDigest: cached.source_digest };
   }

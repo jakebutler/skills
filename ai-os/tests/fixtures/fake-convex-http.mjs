@@ -20,6 +20,9 @@ export async function startFakeConvex({ tokens, environment = "lab", grants = []
     "state:claimTask": (tx, p, a) => core.claimTask(tx, p, { ...a, now: Date.now() }),
     "state:markEntered": (tx, p, a) => core.markEntered(tx, p, { ...a, now: Date.now() }),
     "state:finalizeAttempt": (tx, p, a) => core.finalizeAttempt(tx, p, { ...a, now: Date.now() }),
+    "state:captureLesson": (tx, p, a) => core.captureLesson(tx, p, { ...a, now: Date.now() }),
+    "state:lessonsFor": (tx, p, a) => core.lessonsFor(tx, p, a),
+    "state:exportTask": (tx, p, a) => core.exportTask(tx, p, a.taskId),
     "state:releaseAttempt": (tx, p, a) => core.releaseAttempt(tx, p, { ...a, now: Date.now() }),
   };
   const requests = [];

@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import * as core from "../../packages/backend/convex/lib/core.js";
 import { OfflineRefusal, openLocalCache, OUTBOX_OPERATIONS, reconstructResume, renderTaskView, verifyTaskView } from "../../packages/runtime/src/index.mjs";
+import { createConvexStateAdapter } from "../../packages/runtime/src/index.mjs";
+import { startFakeConvex } from "../fixtures/fake-convex-http.mjs";
 import { createMemoryDb } from "../fixtures/memory-db.mjs";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-continuity-"));
@@ -60,6 +62,15 @@ try {
     cache.resolveConflict(2, "drop");
     assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(cache.outbox().map((item) => item.state), ["accepted", "dropped", "accepted"]);
+    assert.equal(cache.outbox().length, 3);
+    // A client that cannot perform a queued operation replays nothing.
+    cache.enqueue("captureLesson", { identity: "lesson-z", idempotencyKey: "l3" });
+    await assert.rejects(cache.replay({ finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
+    assert.equal(cache.outbox().at(-1).state, "pending");
+    // A queued lesson that lost to newer shared evidence is a conflict, not accepted.
+    const staleClient = { captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
+    assert.deepEqual((await cache.replay(staleClient)).conflicts, [{ seq: 4, operation: "captureLesson", code: "stale-kept-as-history" }]);
+    cache.resolveConflict(4, "drop");
     // Accepted items are never replayed again.
     const settled = calls.length;
     await cache.replay(client);
@@ -111,31 +122,53 @@ try {
     cache.close();
   }
 
+  // --- Replay over the actual Convex HTTP adapter (fake service, real core): queued
+  // lesson captures and finalizations reach the right principals.
+  {
+    const scope = { projectId: "lab-demo", lab: null, audience: "participant" };
+    const service = await startFakeConvex({ tokens: { c: "coord", w: "worker" }, grants: [{ subject: "coord", scope, roles: ["coordinator"] }, { subject: "worker", scope, roles: ["worker"] }], environment: "lab" });
+    try {
+      const state = await createConvexStateAdapter({ url: service.url, coordinatorToken: () => "c", workerToken: () => "w", expectedEnvironment: "lab", allowLoopbackHttp: true });
+      const cache = openLocalCache(path.join(dir, "adapter.db"));
+      cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
+      assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+      assert.deepEqual(await state.lessonsFor({ scope }), [], "an unverified note is stored but not retrieved");
+      cache.close();
+    } finally {
+      await service.close();
+    }
+  }
+
   // --- Read cache: scoped, labelled stale offline, purged on revocation, rebuildable.
   {
     const file = path.join(dir, "reads.db");
+    const coord = { subject: "coord@machine-1", role: "coordinator" };
+    const workerPrincipal = { subject: "worker@machine-1", role: "worker" };
     let cache = openLocalCache(file);
-    const fresh = await cache.read("task:1", "scope-a", async () => ({ title: "A" }), { now: 10, sourceDigest: "d1" });
+    const fresh = await cache.read("task:1", "scope-a", async () => ({ title: "A" }), { principal: coord, now: 10, sourceDigest: "d1" });
     assert.deepEqual(fresh, { value: { title: "A" }, stale: false });
-    const offline = await cache.read("task:1", "scope-a", async () => { throw failure("unavailable"); }, { now: 20 });
+    const offline = await cache.read("task:1", "scope-a", async () => { throw failure("unavailable"); }, { principal: coord, now: 20 });
     assert.deepEqual(offline, { value: { title: "A" }, stale: true, fetchedAt: 10, sourceDigest: "d1" });
-    assert.deepEqual(await cache.read("task:1", "scope-a", null, { online: false }), offline);
+    assert.deepEqual(await cache.read("task:1", "scope-a", null, { principal: coord, online: false }), offline);
+    // Another principal on the same host never sees what the coordinator fetched.
+    assert.deepEqual(await cache.read("task:1", "scope-a", null, { principal: workerPrincipal, online: false }), { value: null, stale: true, missing: true });
+    await assert.rejects(cache.read("task:1", "scope-a", null, { online: false }), /principal/);
     // Another scope never sees scope-a's cached value.
-    assert.deepEqual(await cache.read("task:1", "scope-b", null, { online: false }), { value: null, stale: true, missing: true });
+    assert.deepEqual(await cache.read("task:1", "scope-b", null, { principal: coord, online: false }), { value: null, stale: true, missing: true });
     // Other failures are not masked by the cache.
-    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("invalid-request"); }), /invalid-request/);
+    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("invalid-request"); }, { principal: coord }), /invalid-request/);
     // Revocation: a forbidden answer purges everything cached for that scope.
-    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("forbidden"); }), /forbidden/);
-    assert.equal((await cache.read("task:1", "scope-a", null, { online: false })).missing, true);
-    await cache.read("task:2", "scope-a", async () => 2);
+    await assert.rejects(cache.read("task:1", "scope-a", async () => { throw failure("forbidden"); }, { principal: coord }), /forbidden/);
+    assert.equal((await cache.read("task:1", "scope-a", null, { principal: coord, online: false })).missing, true);
+    await cache.read("task:2", "scope-a", async () => 2, { principal: coord });
     cache.purgeScope("scope-a");
-    assert.equal((await cache.read("task:2", "scope-a", null, { online: false })).missing, true);
+    assert.equal((await cache.read("task:2", "scope-a", null, { principal: coord, online: false })).missing, true);
     // Cache loss: the file is disposable and rebuilds from the service.
     cache.close();
     fs.rmSync(file);
     cache = openLocalCache(file);
-    assert.equal((await cache.read("task:1", "scope-a", null, { online: false })).missing, true);
-    assert.deepEqual(await cache.read("task:1", "scope-a", async () => ({ title: "A" })), { value: { title: "A" }, stale: false });
+    assert.equal((await cache.read("task:1", "scope-a", null, { principal: coord, online: false })).missing, true);
+    assert.deepEqual(await cache.read("task:1", "scope-a", async () => ({ title: "A" }), { principal: coord }), { value: { title: "A" }, stale: false });
     cache.close();
   }
 
@@ -170,6 +203,7 @@ try {
         reservedReviewerFamily: "moonshot-kimi",
         reservations: [{ kind: "reviewer-family", value: "moonshot-kimi" }, { kind: "budget", value: { credits: 9 } }],
         source: { baseCommit: first, headCommit: head },
+        policyIdentity: "policy-v1",
         checks: [{ command: "npm test", exitCode: 0 }],
         usage: { calls: 2 },
         uncertainEffects: [{ id: "permit-3", role: "review" }],
@@ -187,7 +221,9 @@ try {
     // Same head, all artifacts present: the latest checkpoint wins and nothing drifts.
     const clean = reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => true, currentLessons: [...currentLessons, { identity: "lesson-gone", version: 2 }] });
     assert.equal(clean.sourceDrift, false);
-    assert.deepEqual(clean.blockers, []);
+    // Uncertain effects are explicit blockers until reconciled.
+    assert.deepEqual(clean.blockers, ["reconcile uncertain effect permit-3 before any retry"]);
+    assert.match(renderTaskView(clean), /## Blockers\n- reconcile uncertain effect permit-3/);
     assert.deepEqual(clean.authorFamilies, ["openai", "zai-glm"]);
     assert.equal(clean.reservedReviewerFamily, "moonshot-kimi");
     assert.deepEqual(clean.reservations, [{ kind: "budget", value: { credits: 1.5 } }, { kind: "reviewer-family", value: "moonshot-kimi" }], "shared reservations win");
@@ -202,9 +238,25 @@ try {
     git("commit", "-qam", "two");
     const drifted = reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => false, currentLessons });
     assert.equal(drifted.sourceDrift, true);
+    assert.ok(drifted.blockers.some((blocker) => /source drifted/.test(blocker)), "drift is a blocker, not only a flag");
     assert.deepEqual(drifted.missingArtifacts, [{ kind: "patch", uri: "artifact://patch-c1", sha256: sha("p") }]);
     assert.ok(drifted.blockers.includes("lesson lesson-gone v2 is no longer current"));
     assert.ok(drifted.blockers.includes("artifact patch artifact://patch-c1 is missing"));
+
+    // A changed policy blocks stale qualification; the same policy does not.
+    assert.ok(reconstructResume({ bundle, currentPolicyIdentity: "policy-v2" }).blockers.some((blocker) => /policy changed/.test(blocker)));
+    assert.ok(!reconstructResume({ bundle, currentPolicyIdentity: "policy-v1" }).blockers.some((blocker) => /policy changed/.test(blocker)));
+    // The live task's next action (after a repair or reconcile) wins over the checkpoint's.
+    assert.equal(reconstructResume({ bundle: { ...bundle, task: { ...bundle.task, nextAction: "repair: fix review findings" } } }).nextAction, "repair: fix review findings");
+    // A changed reviewer reservation in shared state wins over the checkpoint's family.
+    await mutate((tx) => core.reserve(tx, coordinator, { taskId, kind: "reviewer-family", value: "deepseek", now }));
+    const rereserved = reconstructResume({ bundle: await mutate((tx) => core.exportTask(tx, coordinator, taskId)) });
+    assert.equal(rereserved.reservedReviewerFamily, "deepseek");
+    assert.match(renderTaskView(rereserved), /Reserved reviewer family: deepseek/);
+    // Uncertain attempts block, including after a restore that kept them in previousState.
+    const uncertainBundle = { ...bundle, records: { ...bundle.records, attempts: [{ _id: "attempts:9", generation: 2, state: "restored", previousState: "entered-unknown" }, { _id: "attempts:10", generation: 3, state: "uncertain" }] } };
+    const uncertain = reconstructResume({ bundle: uncertainBundle }).blockers.filter((blocker) => /uncertain attempt/.test(blocker));
+    assert.deepEqual(uncertain, ["reconcile uncertain attempt attempts:9 before any retry", "reconcile uncertain attempt attempts:10 before any retry"]);
 
     // A checkpoint head this checkout never had is surfaced.
     const foreign = { ...bundle, records: { ...bundle.records, artifacts: bundle.records.artifacts.filter((item) => item.kind !== "checkpoint" || JSON.parse(item.inline).source.headCommit !== first) } };
@@ -212,7 +264,9 @@ try {
 
     // Views regenerate deterministically and carry no authority when edited.
     const view = renderTaskView(clean);
-    assert.equal(renderTaskView(reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => true, currentLessons: [...currentLessons, { identity: "lesson-gone", version: 2 }] })).replace(/- State: .*/, ""), view.replace(/- State: .*/, ""));
+    // Regenerated from the same records and checkout (the checkpoint's head again).
+    git("checkout", "-q", first);
+    assert.equal(renderTaskView(reconstructResume({ bundle, repoRoot: repo, artifactAvailable: () => true, currentLessons: [...currentLessons, { identity: "lesson-gone", version: 2 }] })), view);
     assert.deepEqual(verifyTaskView(view), { generated: true, tampered: false });
     assert.deepEqual(verifyTaskView(view.replace("- State: ", "- State: succeeded ")), { generated: true, tampered: true });
     assert.deepEqual(verifyTaskView("# hand-written status\n"), { generated: false, tampered: true });

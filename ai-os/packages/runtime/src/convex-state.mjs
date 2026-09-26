@@ -96,6 +96,9 @@ export async function createConvexStateAdapter({
       return task;
     },
     events: (taskId) => coordinator.query("state:taskEvents", { taskId }),
+    exportTask: (taskId) => coordinator.query("state:exportTask", { taskId }),
+    captureLesson: (args) => coordinator.mutation("state:captureLesson", args),
+    lessonsFor: (args) => coordinator.query("state:lessonsFor", args),
     claimTask: async (args) => {
       const claim = await worker.mutation("state:claimTask", args);
       if (claim.generation) generation = claim.generation;

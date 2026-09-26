@@ -10,7 +10,7 @@ const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex"
 // records: the task export ({ task, records: { attempts, events, artifacts, decisions, reviews, reservations, quarantine } }).
 // currentLessons: lessonsFor(scope) now; a lesson the checkpoint relied on that is no
 // longer current (revoked or superseded) is surfaced as a blocker, never silently reused.
-export function reconstructResume({ bundle, repoRoot = null, artifactAvailable = () => false, currentLessons = null }) {
+export function reconstructResume({ bundle, repoRoot = null, artifactAvailable = () => false, currentLessons = null, currentPolicyIdentity = null }) {
   const { task, records } = bundle;
   const checkpoints = records.artifacts.filter((artifact) => artifact.kind === "checkpoint" && artifact.inline).sort((a, b) => a.at - b.at);
   const latest = checkpoints.length ? JSON.parse(checkpoints.at(-1).inline) : null;
@@ -30,7 +30,19 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
     const current = new Set(currentLessons.map((lesson) => `${lesson.identity}@${lesson.version}`));
     for (const used of latest.lessons) if (!current.has(`${used.identity}@${used.version}`)) findings.push(`lesson ${used.identity} v${used.version} is no longer current`);
   }
-  const uncertainAttempts = records.attempts.filter((attempt) => ["uncertain", "entered-unknown"].includes(attempt.state)).map((attempt) => attempt._id);
+  // Restored attempts keep their original state in previousState.
+  const UNCERTAIN = ["uncertain", "entered-unknown"];
+  const uncertainAttempts = records.attempts.filter((attempt) => UNCERTAIN.includes(attempt.state) || (attempt.state === "restored" && UNCERTAIN.includes(attempt.previousState))).map((attempt) => attempt._id);
+  for (const id of uncertainAttempts) findings.push(`reconcile uncertain attempt ${id} before any retry`);
+  for (const effect of latest?.uncertainEffects ?? []) findings.push(`reconcile uncertain effect ${effect.id ?? JSON.stringify(effect)} before any retry`);
+  const sourceDrift = latest?.source?.headCommit && currentHead ? latest.source.headCommit !== currentHead : null;
+  if (sourceDrift) findings.push("source drifted since the checkpoint: freeze a new candidate and rerun affected checks and review");
+  if (currentPolicyIdentity && latest && latest.policyIdentity !== currentPolicyIdentity) findings.push("policy changed since the checkpoint: revalidate route eligibility and qualification");
+  // Shared reservations win over the checkpoint's copy of the same kind.
+  const reservations = Object.entries(Object.fromEntries([...(latest?.reservations ?? []), ...records.reservations].map(({ kind, value }) => [kind, value])))
+    .map(([kind, value]) => ({ kind, value }))
+    .sort((a, b) => a.kind.localeCompare(b.kind));
+  const reviewerReservation = reservations.find((item) => item.kind === "reviewer-family");
   return {
     taskId: task._id,
     intent: { title: task.title, acceptance: task.acceptance, sourceIdentity: task.sourceIdentity },
@@ -38,19 +50,17 @@ export function reconstructResume({ bundle, repoRoot = null, artifactAvailable =
     decisions: records.decisions.map(({ decision, rationale, evidence }) => ({ decision, rationale, evidence })),
     attempts: records.attempts.map(({ _id, generation, state, identities }) => ({ id: _id, generation, state, identities })),
     authorFamilies: latest?.authorFamilies ?? [],
-    reservedReviewerFamily: latest?.reservedReviewerFamily ?? null,
+    reservedReviewerFamily: reviewerReservation ? reviewerReservation.value : (latest?.reservedReviewerFamily ?? null),
     reviews: records.reviews.map(({ candidateId, status, reviewerFamilies, receiptHash, restored }) => ({ candidateId, status, reviewerFamilies, receiptHash, historical: Boolean(restored) })),
-    // Shared reservations win over the checkpoint's copy of the same kind.
-    reservations: Object.entries(Object.fromEntries([...(latest?.reservations ?? []), ...records.reservations].map(({ kind, value }) => [kind, value])))
-      .map(([kind, value]) => ({ kind, value }))
-      .sort((a, b) => a.kind.localeCompare(b.kind)),
+    reservations,
     checks: latest?.checks ?? [],
     usage: latest?.usage ?? null,
     uncertainEffects: [...(latest?.uncertainEffects ?? []), ...uncertainAttempts.map((id) => ({ attempt: id }))],
     blockers: [...(latest?.blockers ?? []), ...findings, ...missingArtifacts.map((artifact) => `artifact ${artifact.kind} ${artifact.uri} is missing`)],
     missingArtifacts,
-    sourceDrift: latest?.source?.headCommit && currentHead ? latest.source.headCommit !== currentHead : null,
-    nextAction: latest?.nextAction ?? task.nextAction ?? "inspect task state",
+    sourceDrift,
+    // The live task's action reflects repairs and reconciliations after the checkpoint.
+    nextAction: task.nextAction ?? latest?.nextAction ?? "inspect task state",
     // A resume never dispatches by itself.
     autoDispatch: false,
   };
