@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createConvexStateAdapter, QUALIFICATION_LEVELS, validateEnvelope } from "../packages/runtime/src/index.mjs";
+import { createConvexStateAdapter, qualificationFingerprint, qualificationFor, resolveFamily, validateEnvelope } from "../packages/runtime/src/index.mjs";
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -34,10 +34,16 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
   const convexUrl = env.AI_OS_CONVEX_URL;
   const environment = env.AI_OS_CONVEX_ENVIRONMENT;
   const tokensPresent = Boolean(env.AI_OS_COORDINATOR_TOKEN) && Boolean(env.AI_OS_WORKER_TOKEN);
-  add("convex-url", convexUrl ? "ok" : "missing", convexUrl ? new URL(convexUrl).host : "AI_OS_CONVEX_URL not set (no approved deployment)");
+  let convexHost = null;
+  try {
+    convexHost = convexUrl ? new URL(convexUrl).host : null;
+  } catch {
+    convexHost = null;
+  }
+  add("convex-url", !convexUrl ? "missing" : convexHost ? "ok" : "failed", !convexUrl ? "AI_OS_CONVEX_URL not set (no approved deployment)" : convexHost ?? "AI_OS_CONVEX_URL is not a valid URL");
   add("convex-environment", environment ? "ok" : "missing", environment ?? "AI_OS_CONVEX_ENVIRONMENT not set");
   add("convex-tokens", tokensPresent ? "ok" : "missing", "AI_OS_COORDINATOR_TOKEN and AI_OS_WORKER_TOKEN (presence only)");
-  if (convexUrl && environment && tokensPresent) {
+  if (convexHost && environment && tokensPresent) {
     try {
       const state = await createConvexStateAdapter({
         url: convexUrl,
@@ -59,27 +65,53 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
   if (!envelopePath || !fs.existsSync(envelopePath)) {
     add("spend-envelope", "missing", "AI_OS_ENVELOPE: no owner-approved DO envelope file");
   } else {
-    const envelope = JSON.parse(fs.readFileSync(envelopePath, "utf8"));
+    let envelope = null;
+    try {
+      envelope = JSON.parse(fs.readFileSync(envelopePath, "utf8"));
+    } catch (error) {
+      envelope = null;
+      add("spend-envelope", "failed", `unreadable envelope: ${error.message}`);
+    }
+    if (envelope) {
     const errors = validateEnvelope(envelope);
     if (envelope.funding !== "downstream-do") errors.push("funding must be downstream-do for participant work");
     if (!envelope.approvedBy || !envelope.approvedAt) errors.push("envelope needs approvedBy and approvedAt (owner authorization)");
     if (Date.now() >= envelope.expiresAt) errors.push("envelope expired");
     add("spend-envelope", errors.length ? "failed" : "ok", errors.length ? errors.join("; ") : `${envelope.id}: ${envelope.limits.calls} calls, ${envelope.limits.credits} credits`);
+    }
   }
 
   const routesPath = env.AI_OS_ROUTES;
   if (!routesPath || !fs.existsSync(routesPath)) {
     add("qualified-routes", "missing", "AI_OS_ROUTES: no author/reviewer routes with lab prequalification records");
   } else {
-    const routes = JSON.parse(fs.readFileSync(routesPath, "utf8"));
-    const problems = [];
-    for (const [label, entry] of [["author", routes.author], ...(routes.reviewers ?? []).map((item, index) => [`reviewer-${index}`, item])]) {
-      const records = entry?.catalogEntry?.qualifications ?? [];
-      const live = records.filter((record) => record.evidence?.kind !== "mock" && QUALIFICATION_LEVELS.indexOf(record.level) >= QUALIFICATION_LEVELS.indexOf("qualified-for-lab"));
-      if (!live.length) problems.push(`${label} ${entry?.catalogEntry?.modelId ?? "?"} has no live lab qualification`);
+    try {
+      // routes: { qualification: {task,risk,language,runtime,prompt,...}, author: {catalogEntry},
+      //           reviewers: [{catalogEntry}], coordinatorFamily }
+      const routes = JSON.parse(fs.readFileSync(routesPath, "utf8"));
+      const problems = [];
+      const planned = [["implement", "author", routes.author], ...(routes.reviewers ?? []).map((item, index) => ["review", `reviewer-${index}`, item])];
+      for (const [role, label, entry] of planned) {
+        const modelId = entry?.catalogEntry?.modelId;
+        let fingerprint = null;
+        try {
+          fingerprint = qualificationFingerprint({ ...routes.qualification, role, modelId });
+        } catch (error) {
+          problems.push(`${label}: qualification context incomplete (${error.message})`);
+          continue;
+        }
+        const record = entry?.catalogEntry ? qualificationFor(entry.catalogEntry, fingerprint) : null;
+        if (!record || record.evidence?.kind === "mock") problems.push(`${label} ${modelId ?? "?"} lacks a live lab qualification for role ${role} and this task context`);
+      }
+      // The required review must come from outside the author's and coordinator's families.
+      const authorFamilies = routes.author?.catalogEntry ? resolveFamily(routes.author.catalogEntry.modelId).families : [];
+      const excluded = new Set([...authorFamilies, routes.coordinatorFamily ?? "openai", "unknown"]);
+      const outside = (routes.reviewers ?? []).filter((item) => resolveFamily(item.catalogEntry?.modelId).families.every((family) => !excluded.has(family)));
+      if (!outside.length) problems.push("no reviewer outside the author and coordinator families");
+      add("qualified-routes", problems.length ? "failed" : "ok", problems.join("; ") || "author and outside-family reviewers prequalified for this task context");
+    } catch (error) {
+      add("qualified-routes", "failed", `unreadable routes file: ${error.message}`);
     }
-    if (!(routes.reviewers ?? []).length) problems.push("no reviewer routes");
-    add("qualified-routes", problems.length ? "failed" : "ok", problems.join("; ") || "author and reviewers prequalified for lab");
   }
 
   const toolsReady = fs.existsSync(path.join(workspace, "lab/evaluator-tools/node_modules/playwright-core"));

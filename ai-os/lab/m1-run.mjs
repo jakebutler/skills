@@ -27,7 +27,13 @@ export async function runLabTask({ taskDir, root, trial, loop, exposureLedger })
   // Record exposure durably before anything is dispatched: once a model has seen this
   // task version it is no longer untouched for formal comparisons.
   const exposure = { taskId: task.identity.id, taskDigest: task.identity.taskDigest, trial, kind: "development-smoke", at: new Date().toISOString() };
-  fs.appendFileSync(exposureLedger, `${JSON.stringify(exposure)}\n`);
+  const descriptor = fs.openSync(exposureLedger, "a");
+  try {
+    fs.writeSync(descriptor, `${JSON.stringify(exposure)}\n`);
+    fs.fsyncSync(descriptor); // durable before any model sees the task
+  } finally {
+    fs.closeSync(descriptor);
+  }
   const report = await runFeatureLoop({
     ...loop,
     task: { id: task.identity.id, scope: scaffold.namespace.scope, title: task.identity.id, acceptance: [`hidden evaluator for ${task.identity.id}@${task.identity.version}`] },

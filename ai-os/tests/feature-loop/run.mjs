@@ -36,6 +36,8 @@ git(source, "init", "-q", "-b", "main");
 git(source, "-c", "user.email=l@x", "-c", "user.name=l", "add", ".");
 git(source, "-c", "user.email=l@x", "-c", "user.name=l", "commit", "-qm", "scaffold");
 const baseCommit = git(source, "rev-parse", "HEAD");
+// The only task a fresh adapter holds is the loop's shared task.
+const report_task = (state) => state.dump().tasks[0]._id;
 
 const packet = buildWorkerPacket({
   goal: "Implement slugify in src/slugify.mjs so the public tests pass.",
@@ -162,6 +164,20 @@ try {
     assert.equal(report.status, "ready", JSON.stringify(report.blockers));
     assert.deepEqual(report.orientation, { status: "results", findings: 1 });
     assert.ok(dispatcher.permits().some((permit) => permit.role === "read" && permit.state === "success"));
+  }
+
+  // A task advanced by another process fences the next delegated call.
+  {
+    const { run, state } = await setup({ stateOverrides: {} });
+    const original = state.markEntered;
+    state.markEntered = async (args) => {
+      const result = await original(args);
+      await state.advanceElsewhere(report_task(state));
+      return result;
+    };
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.match(report.blockers.join(), /dispatch denied \(stale-fence\)|quarantined/);
   }
 
   // A repair that reproduces the same tree cannot clear the earlier P1 on it.

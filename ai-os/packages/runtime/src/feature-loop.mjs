@@ -70,6 +70,9 @@ export async function runFeatureLoop({
 
   // Run one delegated call under a permit and the session's supervision.
   async function supervised({ attemptId, role, route, qualification, estimate, kind = "initial", generation, work }) {
+    // Refresh the authoritative task generation from shared state right before the
+    // permit, so a task advanced elsewhere fences this call.
+    if (report.sharedTaskId) await state.getTask(report.sharedTaskId);
     let permit;
     try {
       permit = dispatcher.permit({ taskId: provenance.taskId, taskGeneration: generation, coordinatorEpoch: epoch(), role, route, qualification, estimate, kind });

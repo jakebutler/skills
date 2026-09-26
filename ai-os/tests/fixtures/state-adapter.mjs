@@ -24,7 +24,16 @@ export async function createStateAdapter({ scope, coordinator, worker, now = () 
     recordReview: (args) => mutate((tx) => core.recordReview(tx, coordinator, { ...args, now: now() })),
     recordArtifact: (args) => mutate((tx) => core.recordArtifact(tx, coordinator, { ...args, now: now() })),
     events: (taskId) => mutate((tx) => core.taskEvents(tx, coordinator, taskId)),
-    getTask: (taskId) => mutate((tx) => core.getTask(tx, coordinator, taskId)),
+    getTask: async (taskId) => {
+      const task = await mutate((tx) => core.getTask(tx, coordinator, taskId));
+      generation = task.generation;
+      return task;
+    },
+    // Test hook: another process advances the task's generation.
+    advanceElsewhere: (taskId) => mutate(async (tx) => {
+      const task = await tx.get(taskId);
+      await tx.patch(taskId, { generation: task.generation + 1, revision: task.revision + 1 });
+    }),
     currentGeneration: () => generation,
     dump,
   };
