@@ -43,6 +43,25 @@ try {
   assert.ok(!withSecret.chunks.some((chunk) => chunk.path === ".env"));
   // A clean file with non-UTF-8 bytes still matches its tree.
   assert.deepEqual(indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/latin1.mjs" }] }).errors, []);
+  // Indexing hashes the same bytes that supplied the chunks, even if a file changes
+  // between scope resolution and indexing.
+  const originalRead = fs.readFileSync;
+  let slugReads = 0;
+  fs.readFileSync = function (file, ...args) {
+    if (String(file).endsWith("src/slug.mjs")) {
+      slugReads += 1;
+      if (slugReads === 1) return Buffer.from("export const injected = true;\n");
+    }
+    return originalRead.call(this, file, ...args);
+  };
+  try {
+    const raced = indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/slug.mjs" }] });
+    assert.equal(slugReads, 1, "the indexed file is read once");
+    assert.ok(raced.errors.some((error) => /worktree bytes do not match tree/.test(error)));
+    assert.equal(raced.chunks.length, 0, "bytes that fail the tree check cannot produce chunks");
+  } finally {
+    fs.readFileSync = originalRead;
+  }
   // Uncommitted worktree bytes are never labelled as the committed tree.
   fs.appendFileSync(path.join(repo, "src/report.mjs"), "// local edit\n");
   const dirty = indexSnapshot({ repoRoot: repo, tree, scope: taskScope });

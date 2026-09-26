@@ -117,7 +117,7 @@ export function resolveScope(repoRoot, scope, { excludes = DEFAULT_EXCLUDES } = 
       errors.push(`${relative}: invalid range ${startLine}-${endLine} (file has ${lines.length} lines)`);
       continue;
     }
-    resolved.push({ path: normalized, startLine, endLine, fileHash: sha256(bytes), lines });
+    resolved.push({ path: normalized, startLine, endLine, fileHash: sha256(bytes), bytes, lines });
   }
   return { resolved, errors };
 }

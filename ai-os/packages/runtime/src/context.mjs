@@ -1,7 +1,5 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { DEFAULT_EXCLUDES, resolveScope } from "./reader.mjs";
 
 // Query-aware context assembly (S08). Deterministic lexical/structural retrieval over
@@ -45,7 +43,10 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
   for (const file of resolved) {
     const expected = treeBlob(repoRoot, tree, file.path);
     // Hash the file's original bytes: decoded lines lose non-UTF-8 content.
-    const bytes = fs.readFileSync(path.join(fs.realpathSync(repoRoot), file.path));
+    // resolveScope captured these exact bytes while checking the range and file
+    // hash. Reuse them so a concurrent edit cannot make the hash describe bytes
+    // different from the chunks we are about to build.
+    const bytes = file.bytes;
     if (!expected || expected !== blobId(bytes)) {
       errors.push(`${file.path}: worktree bytes do not match tree ${tree.slice(0, 12)}`);
       continue;
