@@ -248,6 +248,11 @@ explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-ex
 explicitDistinctLifecycleKeys.emit({ kind: "reservation", sessionId: "session-explicit", taskId: "task-explicit", attemptId: "attempt-explicit", inferenceId: "inference-explicit", details: { permitId: "permit-explicit" }, dedupKey: "reservation:two", cost: { credits: 1 } });
 assert.equal(explicitDistinctLifecycleKeys.report().reconciliation.reservations, 2, "unrelated explicit lifecycle keys remain separate");
 
+const explicitFalseCannotDowngrade = createTelemetryLedger();
+explicitFalseCannotDowngrade.emit({ kind: "reservation", sessionId: "session-explicit-false", taskId: "task-explicit-false", attemptId: "attempt-explicit-false", details: { permitId: "permit-explicit-false" }, dedupKey: `event:${"a".repeat(64)}`, dedupKeyExplicit: false, cost: { credits: 1 } });
+explicitFalseCannotDowngrade.emit({ kind: "reservation", sessionId: "session-explicit-false", taskId: "task-explicit-false", attemptId: "attempt-explicit-false", details: { permitId: "permit-explicit-false" }, dedupKey: `event:${"b".repeat(64)}`, dedupKeyExplicit: false, cost: { credits: 1 } });
+assert.equal(explicitFalseCannotDowngrade.report().reconciliation.reservations, 2, "raw caller keys stay explicit even with a false provenance hint");
+
 const initialInferenceKeySnapshot = createTelemetryLedger();
 initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, dedupKey: "inference:inference-initial", cost: { credits: 1 } });
 initialInferenceKeySnapshot.emit({ kind: "reservation", inferenceId: "inference-initial", details: { permitId: "permit-initial" }, cost: { credits: 1 } });
