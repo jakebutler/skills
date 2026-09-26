@@ -34,6 +34,10 @@ export function openLocalCache(file, { writer = null } = {}) {
     CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
     CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, quarantine_origin TEXT, quarantine_original_error TEXT, created_at INTEGER NOT NULL);
   `);
+  // Version 7705 briefly used the generic quarantined state. Promote those
+  // rows idempotently, retaining the already-recorded wrong-role error while
+  // marking that the original state/error are no longer recoverable.
+  db.prepare("UPDATE outbox SET state = 'quarantined-wrong-role', quarantine_origin = COALESCE(quarantine_origin, 'unknown') WHERE state = 'quarantined' AND error LIKE 'wrong-role:%'").run();
   // A pre-role-enforcement cache may contain a pending row that this principal
   // could never send. Preserve it as quarantine evidence so it cannot block
   // valid later rows or be replayed under the wrong role.
@@ -73,7 +77,8 @@ export function openLocalCache(file, { writer = null } = {}) {
   async function replay(client) {
     if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
     quarantineWrongRoleRows();
-    const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
+    const wrongRoleCount = () => db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'quarantined-wrong-role' AND principal = ?").get(writerKey).n;
+    const summary = { accepted: 0, quarantined: 0, wrongRoleQuarantined: wrongRoleCount(), conflicts: [], pending: 0 };
     // An unresolved conflict blocks everything queued after it until it is resolved.
     // Report it before any identity preflight, including while the host is offline.
     const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' AND principal = ? ORDER BY seq").all(writerKey);
@@ -91,7 +96,7 @@ export function openLocalCache(file, { writer = null } = {}) {
         sender = typeof client.principalFor === "function" ? await client.principalFor(operation) : null;
       } catch (error) {
         if (["unavailable", "outcome-unknown"].includes(error.code)) {
-          return { accepted: 0, quarantined: 0, conflicts: [], pending: pendingRows.length };
+      return { accepted: 0, quarantined: 0, wrongRoleQuarantined: wrongRoleCount(), conflicts: [], pending: pendingRows.length };
         }
         throw error;
       }

@@ -43,7 +43,7 @@ try {
       },
     };
     // Still down: nothing is accepted and nothing later is replayed ahead of the first item.
-    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 2 });
+    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 2 });
     assert.deepEqual(calls, ["l1"]);
     // A conflict stops replay and exposes it; later items wait.
     mode = "conflict";
@@ -56,17 +56,17 @@ try {
     assert.equal((await cache.replay(client)).conflicts.length, 1);
     assert.equal(calls.length, before, "nothing is sent while a conflict is open");
     const offlineWithConflict = { principalFor: async () => { throw failure("unavailable"); }, captureLesson: async () => assert.fail("offline identity must not send") };
-    assert.deepEqual(await cache.replay(offlineWithConflict), { accepted: 0, quarantined: 0, conflicts: [{ seq: 1, operation: "captureLesson", code: "stale-revision" }], pending: 1 });
+    assert.deepEqual(await cache.replay(offlineWithConflict), { accepted: 0, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [{ seq: 1, operation: "captureLesson", code: "stale-revision" }], pending: 1 });
     assert.throws(() => cache.resolveConflict(2, "drop"), /not in conflict/);
     assert.throws(() => cache.resolveConflict(1, "ignore"), /drop or retry/);
     cache.resolveConflict(1, "drop");
     mode = "up";
-    assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await cache.replay(client), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(cache.outbox().map((item) => item.state), ["dropped", "accepted"]);
     assert.equal(cache.outbox().length, 2);
     // A handle for another principal on the same host never sends this worker's writes.
     const other = openLocalCache(path.join(dir, "outbox.db"), { writer: { subject: "other@machine-1", role: "coordinator" } });
-    assert.deepEqual(await other.replay(client), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await other.replay(client), { accepted: 0, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
     assert.throws(() => other.enqueue("captureLesson", { identity: "lesson-x", idempotencyKey: "l1" }), /different content/, "an idempotency key cannot be taken over by another principal");
     assert.throws(() => other.resolveConflict(1, "retry"), /not in conflict/);
     other.close();
@@ -106,7 +106,7 @@ try {
       },
       captureLesson: async () => assert.fail("the bound principal invoke must be used"),
     };
-    assert.deepEqual(await bound.replay(boundClient), { accepted: 2, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await bound.replay(boundClient), { accepted: 2, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(boundCalls, [["A", "bound-1"], ["A", "bound-2"]]);
     bound.close();
 
@@ -121,24 +121,26 @@ try {
     const oldRoleDb = new DatabaseSync(oldRoleFile);
     oldRoleDb.exec("CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
     oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'conflict', 'stale-revision: old cache', 1)").run("old-lesson", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson" }));
-    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 2)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, error, created_at) VALUES (?, ?, ?, ?, 'quarantined', 'wrong-role: captureLesson requires a coordinator writer principal', 2)").run("old-lesson-7705", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson-7705" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 3)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
     oldRoleDb.close();
     const upgradedRoleCache = openLocalCache(oldRoleFile, { writer: { subject: "worker@machine-1", role: "worker" } });
     assert.equal(upgradedRoleCache.outbox()[0].state, "quarantined-wrong-role");
     assert.deepEqual(upgradedRoleCache.wrongRoleQuarantined()[0].args, { idempotencyKey: "old-lesson" });
+    assert.equal(upgradedRoleCache.wrongRoleQuarantined().find((item) => item.idempotency_key === "old-lesson-7705").quarantine_origin, "unknown");
     const replayed = [];
     const roleClient = {
       principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: roleClient[operation] }),
       finalizeAttempt: async (args) => { replayed.push(args.idempotencyKey); return { accepted: true }; },
     };
-    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 2, conflicts: [], pending: 0 });
     assert.equal(upgradedRoleCache.wrongRoleQuarantined()[0].quarantine_original_error, "stale-revision: old cache");
     assert.deepEqual(replayed, ["new-finalize"]);
     upgradedRoleCache.close();
 
     const offline = openLocalCache(path.join(dir, "offline-identity.db"), { writer: { subject: "coord", role: "coordinator" } });
     offline.enqueue("captureLesson", { idempotencyKey: "offline-1" });
-    assert.deepEqual(await offline.replay({ principalFor: async () => { throw failure("outcome-unknown"); }, captureLesson: async () => assert.fail("offline identity must not send") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 1 });
+    assert.deepEqual(await offline.replay({ principalFor: async () => { throw failure("outcome-unknown"); }, captureLesson: async () => assert.fail("offline identity must not send") }), { accepted: 0, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 1 });
     offline.close();
   }
 
@@ -182,7 +184,7 @@ try {
     const late = await claimed("late");
     cache.enqueue("finalizeAttempt", { attemptId: late.claim.attemptId, generation: late.claim.generation, outcome: "succeeded", result: { status: "ok" }, idempotencyKey: "fin-late" });
     now += 10 * 60_000;
-    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 1, conflicts: [], pending: 0 });
+    assert.deepEqual(await cache.replay(client), { accepted: 0, quarantined: 1, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
     assert.equal((await mutate((tx) => core.getTask(tx, coordinator, late.taskId))).state === "succeeded", false);
     cache.close();
   }
@@ -201,7 +203,7 @@ try {
       workerCache.close();
       const cache = openLocalCache(path.join(dir, "adapter.db"), { writer: { subject: "coord", role: "coordinator" } });
       cache.enqueue("captureLesson", { scope, identity: "lesson-offline", status: "unverified", content: { guidance: "note" }, evidence: {}, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "cap-offline" });
-      assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+      assert.deepEqual(await cache.replay(state), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
       assert.deepEqual(await state.lessonsFor({ scope }), [], "an unverified note is stored but not retrieved");
       const sender = await state.principalFor("captureLesson");
       assert.deepEqual({ subject: sender.subject, role: sender.role }, { subject: "coord", role: "coordinator" }, "replay identity comes from the authenticated coordinator token");
@@ -211,7 +213,7 @@ try {
       coordinatorToken = "w";
       await assert.rejects(swapped.replay(state), /identity-mismatch|not coordinator:coord/);
       coordinatorToken = "c";
-      assert.deepEqual(await swapped.replay(state), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+      assert.deepEqual(await swapped.replay(state), { accepted: 1, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
       swapped.close();
       cache.close();
     } finally {
@@ -234,7 +236,7 @@ try {
     assert.equal(upgraded.legacyPending(), 2);
     assert.equal(upgraded.legacyOutbox().find((item) => item.idempotency_key === "old-2").error, "stale-revision: legacy");
     assert.equal((await upgraded.read("k", "s", null, { principal: { subject: "worker@machine-1", role: "worker" }, online: false })).missing, true);
-    assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker", invoke: async () => assert.fail("legacy rows must not replay") }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker", invoke: async () => assert.fail("legacy rows must not replay") }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, wrongRoleQuarantined: 0, conflicts: [], pending: 0 });
     upgraded.close();
   }
 
