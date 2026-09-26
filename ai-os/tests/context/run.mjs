@@ -143,9 +143,21 @@ try {
   const stale = assembleContext({ ...base, currentTree: staleTree, pinned: ["slugify"] });
   assert.equal(stale.status, "needs-expansion");
   assert.ok(stale.rejected.every((item) => /not the current tree/.test(item.reason)));
-  assert.match(stale.blockers[0], /pinned spans unavailable/);
+  assert.ok(stale.blockers.some((blocker) => /pinned spans unavailable/.test(blocker)));
   const changedFile = assembleContext({ ...base, currentFileHashes: Object.fromEntries(index.chunks.map((chunk) => [chunk.path, chunk.path === "src/articles.mjs" ? "0".repeat(64) : chunk.fileHash])) });
   assert.ok(changedFile.rejected.some((item) => item.id.startsWith("src/articles.mjs") && /file changed/.test(item.reason)));
+  assert.equal(changedFile.status, "needs-expansion");
+
+  // A line-scoped file is not covered merely because its path is present: wider
+  // chunks outside the authorized range still need explicit expansion.
+  const lineScopedIndex = indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/slug.mjs", startLine: 2, endLine: 4 }] });
+  const lineScoped = assembleContext({ ...base, index: lineScopedIndex, pinned: ["slugify"], wider });
+  assert.equal(lineScoped.status, "needs-expansion");
+  assert.ok(lineScoped.expansionRequests.some((request) => request.path === "src/slug.mjs"));
+
+  // A stale wider index cannot silently certify a complete caller scan.
+  const staleWider = assembleContext({ ...base, pinned: ["slugify"], wider: { ...wider, tree: "f".repeat(40) } });
+  assert.equal(staleWider.status, "needs-expansion");
 
   // Lessons: own scope or an approved promotion only; never proposals or other trials.
   const lesson = (overrides) => ({ identity: "slug-rule", version: 1, status: "verified", current: true, scopeKey, content: { guidance: "Keep first slugs." }, ...overrides });
@@ -222,6 +234,7 @@ try {
   const arm = { caseSetDigest: "cases-v1", cases: 12, successes: 10, criticalOmissions: 1, costUsd: 1.0, latencyMs: 1000, promptTokens: 9000 };
   assert.deepEqual(contextActivationDecision({ baseline: arm, candidate: { ...arm, promptTokens: 3000 } }), { activate: false, reasons: ["no measured end-to-end gain (prompt-size reduction alone does not count)"] });
   assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.6 } }).activate, true);
+  assert.equal(contextActivationDecision({ baseline: { ...arm, costUsd: null }, candidate: { ...arm, costUsd: 0.6 } }).activate, false);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, criticalOmissions: 2 } }).reasons.join(), /critical omissions rose/);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, successes: 9 } }).reasons.join(), /task success fell/);
   assert.match(contextActivationDecision({ baseline: { ...arm, cases: 4 }, candidate: { ...arm, cases: 4, costUsd: 0.5 } }).reasons.join(), /frozen cases/);

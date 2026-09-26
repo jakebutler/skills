@@ -152,9 +152,13 @@ export function assembleContext({
   };
   // A partly indexed scope cannot be reported ready: requested source would be missing.
   const indexErrors = [...(index.errors ?? [])];
+  let staleScopedChunks = 0;
   const chunks = index.chunks.filter(allowed).filter((chunk) => {
     const stale = fresh(chunk);
-    if (stale) rejected.push({ id: chunk.id, reason: stale });
+    if (stale) {
+      staleScopedChunks += 1;
+      rejected.push({ id: chunk.id, reason: stale });
+    }
     return !stale;
   });
 
@@ -186,14 +190,22 @@ export function assembleContext({
   const callers = chunks.filter((chunk) => !isPinned(chunk) && chunk.references.some((name) => pinnedSymbols.has(name)));
   const expansionRequests = [];
   const expanded = [];
+  let widerStaleChunks = 0;
+  let widerIncomplete = false;
   if (wider) {
-    const inScope = new Set(chunks.map((chunk) => chunk.path));
+    widerIncomplete = wider.tree !== currentTree || (wider.errors ?? []).length > 0;
     for (const chunk of wider.chunks.filter(allowed)) {
-      if (inScope.has(chunk.path) || !chunk.references.some((name) => pinnedSymbols.has(name))) continue;
-      if (fresh(chunk)) continue;
+      const stale = fresh(chunk);
+      if (stale) {
+        widerStaleChunks += 1;
+        continue;
+      }
+      const covered = chunks.some((scoped) => scoped.path === chunk.path && scoped.fileHash === chunk.fileHash && scoped.startLine <= chunk.startLine && scoped.endLine >= chunk.endLine);
+      if (covered || !chunk.references.some((name) => pinnedSymbols.has(name))) continue;
       if (expansions.includes(chunk.path)) expanded.push(chunk);
       else if (!expansionRequests.some((request) => request.path === chunk.path)) expansionRequests.push({ path: chunk.path, symbol: chunk.symbol, reason: `calls pinned ${chunk.references.filter((name) => pinnedSymbols.has(name)).join(", ")}` });
     }
+    widerIncomplete ||= widerStaleChunks > 0;
   }
   const critical = [...pinnedChunks, ...callers, ...expanded];
 
@@ -212,8 +224,10 @@ export function assembleContext({
   const blockers = [];
   // Count only: an unindexed path never passed authorization, so it is not named here.
   if (indexErrors.length) blockers.push(`requested scope was only partly indexed: ${indexErrors.length} entr${indexErrors.length === 1 ? "y" : "ies"} missing, excluded or stale`);
+  if (staleScopedChunks) blockers.push(`requested scope contains ${staleScopedChunks} stale indexed entr${staleScopedChunks === 1 ? "y" : "ies"}`);
   if (missingPins.length) blockers.push(`pinned spans unavailable (stale, unauthorized or absent): ${missingPins.join(", ")}`);
   if (expansionRequests.length) blockers.push(`critical callers outside scope need expansion: ${expansionRequests.map((request) => request.path).join(", ")}`);
+  if (widerIncomplete) blockers.push(`wider context index is incomplete: ${widerStaleChunks} stale entr${widerStaleChunks === 1 ? "y" : "ies"} or index errors`);
   if (used > budgetTokens) blockers.push(`mandatory and critical context needs ${used} tokens; budget ${budgetTokens}: decompose the task`);
 
   // Optional chunks: highest score first, largest level that still fits.
@@ -259,7 +273,7 @@ export function assembleContext({
   const prefixText = stablePrefix.map((item) => `${item.id}\n${item.text}`).join("\n\n");
   return {
     format: "ai-os-context-v1",
-    status: indexErrors.length || missingPins.length || expansionRequests.length ? "needs-expansion" : blockers.length ? "needs-decomposition" : "ready",
+    status: indexErrors.length || staleScopedChunks || missingPins.length || expansionRequests.length || widerIncomplete ? "needs-expansion" : blockers.length ? "needs-decomposition" : "ready",
     query,
     scopeKey,
     tree: currentTree,
@@ -317,6 +331,10 @@ export function cacheReport({ host, capabilities = {}, usage = null, prefixDiges
 // activate the feature: success, omissions, cost and latency all have to hold up.
 export function contextActivationDecision({ baseline, candidate, minCases = 10 }) {
   const reasons = [];
+  if (!Number.isFinite(baseline?.costUsd)) reasons.push("baseline cost measurement missing");
+  if (!Number.isFinite(candidate?.costUsd)) reasons.push("candidate cost measurement missing");
+  if (!Number.isFinite(baseline?.latencyMs)) reasons.push("baseline latency measurement missing");
+  if (!Number.isFinite(candidate?.latencyMs)) reasons.push("candidate latency measurement missing");
   // Same frozen cases, by identity: equal counts of different cases do not compare.
   if (!baseline.caseSetDigest || candidate.caseSetDigest !== baseline.caseSetDigest || candidate.cases !== baseline.cases) reasons.push("arms ran different case sets");
   if (candidate.cases < minCases) reasons.push(`only ${candidate.cases} frozen cases; need ${minCases}`);
