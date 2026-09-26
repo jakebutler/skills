@@ -137,6 +137,8 @@ try {
   assert.equal((await call("fake-400-unknown-model")).error.scope, "model");
   assert.equal((await call("fake-400-dotted-missing")).error.scope, "model", "dotted model ids");
   assert.equal((await call("fake-400-unknown-option")).error.scope, "request", "unknown option is not a missing model");
+  assert.equal((await call("fake-400-not-available")).error.scope, "model");
+  assert.equal((await call("fake-400-model-unknown")).error.scope, "model");
   assert.equal((await call("fake-unsupported-format")).error.scope, "request");
   const crlf = await call("fake-crlf-stream", { stream: true });
   assert.equal(crlf.status, "completed");
