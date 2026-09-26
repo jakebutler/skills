@@ -66,6 +66,9 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
 
   function submit(job) {
     if (closed) return { status: "refused", reason: "scheduler closed" };
+    if (!job.estimate || !Number.isFinite(job.estimate.tokens) || job.estimate.tokens < 0 || !Number.isFinite(job.estimate.credits) || job.estimate.credits < 0) {
+      throw new Error("estimate tokens and credits are required and must be finite and non-negative");
+    }
     const bad = ESTIMATE_FIELDS.filter((key) => job.estimate?.[key] !== undefined && !(Number.isFinite(job.estimate[key]) && job.estimate[key] >= 0));
     if (bad.length) throw new Error(`estimate ${bad.join(", ")} must be finite and non-negative`);
     const identity = jobIdentity(job);

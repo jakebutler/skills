@@ -76,6 +76,7 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   // Estimates must be finite and non-negative.
   assert.throws(() => sequential.submit(writer("neg", { estimate: { tokens: 1, credits: -5 } })), /finite and non-negative/);
   assert.throws(() => sequential.submit(writer("nan", { estimate: { tokens: Number.NaN, credits: 0 } })), /finite and non-negative/);
+  assert.throws(() => sequential.submit({ ...writer("missing-estimate"), estimate: undefined }), /tokens and credits are required/);
   assert.throws(() => createScheduler({ capacity: { ...capacity(), executorSlots: 1.5 }, now }), /finite.*non-negative.*integer/);
 
   // Rate: requests per minute and worst-case tokens per minute per model.
