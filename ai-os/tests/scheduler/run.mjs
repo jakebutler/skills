@@ -76,6 +76,7 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   // Estimates must be finite and non-negative.
   assert.throws(() => sequential.submit(writer("neg", { estimate: { tokens: 1, credits: -5 } })), /finite and non-negative/);
   assert.throws(() => sequential.submit(writer("nan", { estimate: { tokens: Number.NaN, credits: 0 } })), /finite and non-negative/);
+  assert.throws(() => createScheduler({ capacity: { ...capacity(), executorSlots: 1.5 }, now }), /finite.*non-negative.*integer/);
 
   // Rate: requests per minute and worst-case tokens per minute per model.
   const rate = createScheduler({ capacity: { ...capacity(), executorSlots: 20, reviewReservedSlots: 0, models: { "glm-5.3": { rpm: 2, tpm: 1_000_000 } } }, now });
@@ -95,6 +96,9 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   const unknown = createScheduler({ capacity: capacity(), now });
   unknown.submit(writer("u", { modelId: "new-model" }));
   assert.match(start(unknown).waiting[0].reasons.join(), /no observed capacity/);
+  const inheritedModel = createScheduler({ capacity: { ...capacity(), models: {} }, now });
+  inheritedModel.submit(writer("inherited-model", { modelId: "toString" }));
+  assert.match(start(inheritedModel).waiting[0].reasons.join(), /no observed capacity/);
   // Build/test capacity is separate from executor slots.
   const build = createScheduler({ capacity: { ...capacity(), executorSlots: 5, reviewReservedSlots: 0 }, now });
   build.submit(writer("b1", { needsBuild: true }));

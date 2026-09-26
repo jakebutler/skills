@@ -11,11 +11,12 @@ const WINDOW_MS = 60_000;
 export const JOB_STATES = Object.freeze(["queued", "reserved", "running", "succeeded", "failed", "parked", "uncertain", "cancelled"]);
 const ESTIMATE_FIELDS = ["tokens", "outputTokens", "reasoningTokens", "credits"];
 const CAPACITY_FIELDS = ["executorSlots", "reviewReservedSlots", "buildSlots", "globalCredits"];
+const INTEGER_CAPACITY_FIELDS = new Set(["executorSlots", "reviewReservedSlots", "buildSlots"]);
 
 function validateCapacityScalars(capacity, { requireAll = false } = {}) {
   for (const field of CAPACITY_FIELDS) {
-    if ((requireAll || Object.hasOwn(capacity ?? {}, field)) && !(Number.isFinite(capacity?.[field]) && capacity[field] >= 0)) {
-      throw new Error(`capacity ${field} must be finite and non-negative`);
+    if ((requireAll || Object.hasOwn(capacity ?? {}, field)) && !(Number.isFinite(capacity?.[field]) && capacity[field] >= 0 && (!INTEGER_CAPACITY_FIELDS.has(field) || Number.isSafeInteger(capacity[field])))) {
+      throw new Error(`capacity ${field} must be finite and non-negative${INTEGER_CAPACITY_FIELDS.has(field) ? " and an integer" : ""}`);
     }
   }
   for (const [modelId, model] of Object.entries(capacity?.models ?? {})) {
@@ -103,7 +104,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     if (held.length >= limits.executorSlots) reasons.push("no executor slot");
     else if (job.role !== "review" && held.filter((item) => item.role !== "review").length >= writerSlots) reasons.push("remaining slots are reserved for review");
     if (job.needsBuild && held.filter((item) => item.needsBuild).length >= (limits.buildSlots ?? 0)) reasons.push("no build/test slot");
-    const model = limits.models?.[job.modelId];
+    const model = Object.hasOwn(limits.models ?? {}, job.modelId) ? limits.models[job.modelId] : null;
     if (!model) reasons.push(`no observed capacity for ${job.modelId}`);
     else {
       const window = recent(job.modelId, excludeIdentity);
