@@ -41,6 +41,8 @@ const server = await startFakeDoServer({
       { claim: "not in scope", path: "src/other.ts", startLine: 1, endLine: 1, quote: "x" },
     ]),
     "reader-none": findingsReply([]),
+    "reader-schema-bad": () => ({ json: { model: "glm-5.3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '{"complete":true}' } }] } }),
+    "reader-second-range": findingsReply([{ claim: "returns session", path: "src/auth.ts", startLine: 3, endLine: 3, quote: "return createSession(user);" }]),
     "reader-incomplete": findingsReply([], false),
     "reader-500": () => ({ status: 500, raw: "{}" }),
     "reader-notjson": () => ({ json: { model: "glm-5.3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "I think login is fine." } }] } }),
@@ -73,8 +75,11 @@ try {
   assert.match(resolveScope(repo, [{ path: "src/link.ts" }]).errors[0], /escapes the repository boundary/);
   fs.mkdirSync(path.join(repo, "private-packet"));
   fs.writeFileSync(path.join(repo, "private-packet/plan.md"), "owner notes\n");
-  const withPrivate = await reader("reader-good", { excludes: [/(^|\/)private-packet(\/|$)/] }).read({ question: "q", scope: [{ path: "private-packet/plan.md" }] });
+  fs.writeFileSync(path.join(repo, "private-packet/notes.md"), "more owner notes\n");
+  const globalExclude = /(^|\/)private-packet(\/|$)/g;
+  const withPrivate = await reader("reader-good", { excludes: [globalExclude] }).read({ question: "q", scope: [{ path: "private-packet/plan.md" }, { path: "private-packet/notes.md" }] });
   assert.equal(withPrivate.status, "not-run");
+  assert.equal(withPrivate.errors.length, 2, "a stateful exclusion regex still excludes every file");
   assert.match(withPrivate.errors[0], /excluded input/);
 
   // Exact small lookup performs no LLM request.
@@ -86,6 +91,8 @@ try {
   assert.equal(chatCount(), before);
   const { resolved } = resolveScope(repo, scope);
   assert.equal(exactSearch(resolved, /user/, { maxMatches: 2 }).status, "truncated");
+  const sticky = exactSearch(resolved, /user/g);
+  assert.equal(sticky.matches.length, exactSearch(resolved, /user/).matches.length, "global regex state does not skip lines");
 
   // Semantic read uses the DO path; grounded quotes verify mechanically.
   const semantic = await reader("reader-good").read({ question: "when does login throw?", scope });
@@ -107,6 +114,14 @@ try {
   // True negative vs incomplete vs not-run vs denied.
   assert.equal((await reader("reader-none").read({ question: "any SQL?", scope })).status, "no-results");
   assert.equal((await reader("reader-incomplete").read({ question: "any SQL?", scope })).status, "partial");
+  const schemaBad = await reader("reader-schema-bad").read({ question: "any SQL (schema)?", scope });
+  assert.equal(schemaBad.status, "partial", "schema-invalid JSON is not a true negative");
+  assert.equal((await reader("reader-schema-bad").read({ question: "any SQL (schema)?", scope })).metrics.cacheHit, false);
+  const twoRanges = await reader("reader-second-range").read({
+    question: "what does login return?",
+    scope: [{ path: "src/auth.ts", startLine: 1, endLine: 1 }, { path: "src/auth.ts", startLine: 3, endLine: 3 }],
+  });
+  assert.equal(twoRanges.findings[0].verified, true, "a citation in the second range of the same file verifies");
   assert.equal((await reader("reader-notjson").read({ question: "any SQL?", scope })).status, "partial");
   const policyDenied = await reader("denied-model").read({ question: "q", scope });
   assert.equal(policyDenied.status, "denied");

@@ -27,6 +27,8 @@ const DEFAULT_EXCLUDES = [
 ];
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+// Callers may pass /g or /y regexes; strip the state so every test starts fresh.
+const stateless = (pattern) => new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
 
 export const READING_SCHEMA = Object.freeze({
   type: "object",
@@ -78,7 +80,7 @@ export function resolveScope(repoRoot, scope, { excludes = DEFAULT_EXCLUDES } = 
       continue;
     }
     const normalized = path.relative(root, real).split(path.sep).join("/");
-    if (excludes.some((pattern) => pattern.test(normalized))) {
+    if (excludes.some((pattern) => stateless(pattern).test(normalized))) {
       errors.push(`${relative}: excluded input`);
       continue;
     }
@@ -105,7 +107,7 @@ function rangeText(entry, startLine = entry.startLine, endLine = entry.endLine) 
 
 // Deterministic search: no model involved.
 export function exactSearch(resolved, pattern, { maxMatches = 200 } = {}) {
-  const matcher = pattern instanceof RegExp ? pattern : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const matcher = pattern instanceof RegExp ? stateless(pattern) : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const matches = [];
   let truncated = false;
   for (const entry of resolved) {
@@ -129,9 +131,11 @@ export function exactSearch(resolved, pattern, { maxMatches = 200 } = {}) {
 
 // Mechanical grounding of one finding against the snapshot the model was shown.
 export function validateFinding(finding, resolved) {
-  const entry = resolved.find((candidate) => candidate.path === finding.path);
-  if (!entry) return { ...finding, verified: false, problem: "path-not-in-scope" };
   const { startLine, endLine } = finding;
+  const samePath = resolved.filter((candidate) => candidate.path === finding.path);
+  if (!samePath.length) return { ...finding, verified: false, problem: "path-not-in-scope" };
+  // Several ranges of one file may be in scope; use the one containing the citation.
+  const entry = samePath.find((candidate) => startLine >= candidate.startLine && endLine <= candidate.endLine) ?? samePath[0];
   if (!Number.isInteger(startLine) || !Number.isInteger(endLine) || startLine < entry.startLine || endLine > entry.endLine || endLine < startLine) {
     return { ...finding, verified: false, problem: "invalid-range" };
   }
@@ -257,7 +261,17 @@ export function createReader({ repoRoot, project, trial = null, transport, model
     } catch {
       return finish({ ...base, status: response.status === "truncated" ? "truncated" : "partial", errors: ["model output was not valid findings JSON"], findings: [] });
     }
-    const findings = (Array.isArray(parsed.findings) ? parsed.findings : []).map((finding) => validateFinding(finding, included));
+    const schemaValid =
+      parsed &&
+      Array.isArray(parsed.findings) &&
+      typeof parsed.complete === "boolean" &&
+      Array.isArray(parsed.notFound) &&
+      typeof parsed.uncertainty === "string";
+    if (!schemaValid) {
+      // Never turn a malformed payload into a true negative.
+      return finish({ ...base, status: response.status === "truncated" ? "truncated" : "partial", errors: ["model output did not match the findings schema"], findings: [] });
+    }
+    const findings = parsed.findings.map((finding) => validateFinding(finding, included));
     const unverified = findings.filter((finding) => !finding.verified);
     let status;
     if (response.status === "truncated") status = "truncated";
