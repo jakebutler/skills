@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 export * from "./access.mjs";
 export * from "./binding.mjs";
+export * from "./convex-state.mjs";
 export * from "./dispatch.mjs";
 export * from "./do-catalog.mjs";
 export * from "./do-transport.mjs";
