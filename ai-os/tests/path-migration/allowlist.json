@@ -1,0 +1,60 @@
+{
+  "description": "Occurrence-specific reasons for every tracked mention of the pre-R00 directory name. Match is file plus exact trimmed line content.",
+  "entries": [
+    {
+      "file": "ai-os-template/README.md",
+      "reason": "README-only moved notice for floating consumer links; the notice names the old directory by design.",
+      "wholeFile": true
+    },
+    {
+      "file": "ai-os/DESIGN-MEMO.md",
+      "line": "| D12 | Template commits on branch `ai-os-template/v0.1`, merged via PR |",
+      "reason": "Historical decision record naming an existing Git branch."
+    },
+    {
+      "file": "ai-os/PROOF-HARNESS-IMPLEMENTATION-PROPOSAL.md",
+      "line": "Deliverables in `ai-os-template`:",
+      "reason": "Dated 2026-07-19 approval record; preserved verbatim."
+    },
+    {
+      "file": "ai-os/PROOF-HARNESS-IMPLEMENTATION-PROPOSAL.md",
+      "line": "- a generic inventory entrypoint under `ai-os-template/scripts/`;",
+      "reason": "Dated 2026-07-19 approval record; preserved verbatim."
+    },
+    {
+      "file": "ai-os/PROOF-HARNESS-IMPLEMENTATION-PROPOSAL.md",
+      "line": "ai-os-template/experiments/YYYY-MM-DD-composer-vs-sol-backend/",
+      "reason": "Dated 2026-07-19 approval record; preserved verbatim. New experiment artifacts belong under ai-os/experiments/."
+    },
+    {
+      "file": "ai-os/WALKTHROUGH.html",
+      "linePrefix": "<span class=\"body\">Whole <code>ai-os-template/</code> tree is untracked in the skills repo",
+      "reason": "Historical v0.1 open question about the original commit strategy."
+    },
+    {
+      "file": "ai-os/package.json",
+      "line": "\"name\": \"@corvo/ai-os-template\",",
+      "reason": "Private package name is stable identity until R02 restructures package boundaries."
+    },
+    {
+      "file": "ai-os/runtime/ai-os.config.json",
+      "line": "\"project\": \"ai-os-template\",",
+      "reason": "Stable project identity; renaming it requires an explicit identity migration."
+    },
+    {
+      "file": "ai-os/runtime/tools.md",
+      "line": "- Project: `ai-os-template`",
+      "reason": "Generated tool cache rendered from the stable project identity."
+    },
+    {
+      "file": "ai-os/routing/model-evidence.json",
+      "line": "\"url\": \"https://github.com/jakebutler/skills/tree/33ac937d846f882ef5f35e383c7b196db1bfcfa2/ai-os-template/experiments/2026-07-14-frontend-route\",",
+      "reason": "Exact-commit provenance for a historical experiment result."
+    },
+    {
+      "file": "ai-os/tests/path-migration/allowlist.json",
+      "reason": "This allowlist.",
+      "wholeFile": true
+    }
+  ]
+}

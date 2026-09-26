@@ -472,7 +472,7 @@
   <main>
     <header class="title">
       <h1>AI Engineering OS — Walkthrough</h1>
-      <p class="meta">Template v0.3 · Routing rebalance 2026-07-13 · Source of truth: <code>ai-os-template/DESIGN-MEMO.md</code> and <code>routing/model-routing.md</code></p>
+      <p class="meta">Template v0.3 · Routing rebalance 2026-07-13 · Source of truth: <code>ai-os/DESIGN-MEMO.md</code> and <code>routing/model-routing.md</code></p>
     </header>
 
     <section id="intro">
@@ -843,14 +843,14 @@
 
       <div class="callout judgment">
         <span class="tag">Judgment · #A6 — Codex delegation skills generalized</span>
-        <p>The three <code>codex-implementation</code>/<code>codex-review</code>/<code>codex-computer-use</code> skills you authored for lower-db are now the canonical delegation surfaces of the OS. Codex generalized them to <code>ai-os-template/skills/</code> with lower-db-specific template bindings filled per instance. Lower dB keeps its bound copies verbatim.</p>
+        <p>The three <code>codex-implementation</code>/<code>codex-review</code>/<code>codex-computer-use</code> skills you authored for lower-db are now the canonical delegation surfaces of the OS. Codex generalized them to <code>ai-os/skills/</code> with lower-db-specific template bindings filled per instance. Lower dB keeps its bound copies verbatim.</p>
       </div>
     </section>
 
     <section id="instantiation">
       <h2>11 · Instantiation — how a template becomes a live repo instance</h2>
 
-      <p>Every instantiated repo gets <code>docs/ai-os-manifest.md</code>. Schema and full checklist in <code>ai-os-template/instances/MANIFEST-SCHEMA.md</code>. Summary of the procedure:</p>
+      <p>Every instantiated repo gets <code>docs/ai-os-manifest.md</code>. Schema and full checklist in <code>ai-os/instances/MANIFEST-SCHEMA.md</code>. Summary of the procedure:</p>
 
       <ol>
         <li>Codex recon packet: stack, verification commands, existing doc roles, conventions, collision risks.</li>
@@ -863,7 +863,7 @@
       </ol>
 
       <h3>Full template layout</h3>
-      <div class="file-tree">ai-os-template/
+      <div class="file-tree">ai-os/
 ├── README.md                 Entry point + status
 ├── DESIGN-MEMO.md            Architecture, contracts, decisions record
 ├── WALKTHROUGH.html          This page
@@ -916,8 +916,8 @@
         <tr><th>Repo</th><th>Status</th><th>Branch</th><th>What's there</th></tr>
         <tr><td>Lower dB</td><td class="status-good">Committed (not pushed)</td><td><code>codex/ai-os-instance</code> in <code>.worktrees/ai-os-instance</code></td><td>Your repo-overlay installed verbatim (kernel + operations docs + skills) + <code>docs/ai-os-manifest.md</code> + dated changelog entry. 16 files staged by name per house rules.</td></tr>
         <tr><td>FreshProof</td><td class="status-good">Committed (not pushed)</td><td><code>codex/ai-os-instance</code> in <code>.worktrees/ai-os-instance</code></td><td>Expanded <code>AGENTS.md</code> (nextjs-agent-rules marker block preserved byte-identical), thin <code>CLAUDE.md</code> adapter, new <code>PROJECT-STATUS.md</code> + <code>CHANGELOG.md</code> (missing roles), manifest, bound Codex skills. 8 files.</td></tr>
-        <tr><td>corvo-labs-dot-com</td><td class="status-pending">Queued</td><td>—</td><td>Plan at <code>ai-os-template/instances/corvo-labs-dot-com-plan.md</code>. Composer is the bounded frontend default; a smaller slice may revalidate the experimental GLM route.</td></tr>
-        <tr><td>ai-os-template itself</td><td class="status-live">v0.9 throughput policy validation</td><td><code>codex/agent-throughput-policy</code></td><td>Breadth-first discovery, one correction batch, focused checks, risk-based review, and one broad gate are executable policy. Historical routing experiments remain under <code>experiments/</code>.</td></tr>
+        <tr><td>corvo-labs-dot-com</td><td class="status-pending">Queued</td><td>—</td><td>Plan at <code>ai-os/instances/corvo-labs-dot-com-plan.md</code>. Composer is the bounded frontend default; a smaller slice may revalidate the experimental GLM route.</td></tr>
+        <tr><td>ai-os itself</td><td class="status-live">v0.9 throughput policy validation</td><td><code>codex/agent-throughput-policy</code></td><td>Breadth-first discovery, one correction batch, focused checks, risk-based review, and one broad gate are executable policy. Historical routing experiments remain under <code>experiments/</code>.</td></tr>
       </table>
 
       <p>Neither instance branch is pushed. Review the worktree diffs at your leisure. Lower dB has its own <code>/publish-slice</code>; FreshProof can go via <code>gh pr create</code>.</p>
@@ -943,7 +943,7 @@
         </li>
         <li>
           <span class="q">Where does the routing matrix live long-term?</span>
-          <span class="body">Right now it's in the template repo (<code>ai-os-template/routing/</code>). Every instance references it by absolute path. For v1 that's fine. For a "shared config" that changes when model quality shifts (Opus 4.9, GLM-6, etc.), do you want (a) each instance copies it in, (b) instances symlink to a canonical location, (c) it becomes an installable plugin package? Not urgent, but decides the shape of matrix updates. <strong>RESOLVED:</strong> Manifest version-pin reference; symlink rejected because committed symlinks to local paths dangle on clone/CI (pushback accepted).</span>
+          <span class="body">Right now it's in the template repo (<code>ai-os/routing/</code>). Every instance references it by absolute path. For v1 that's fine. For a "shared config" that changes when model quality shifts (Opus 4.9, GLM-6, etc.), do you want (a) each instance copies it in, (b) instances symlink to a canonical location, (c) it becomes an installable plugin package? Not urgent, but decides the shape of matrix updates. <strong>RESOLVED:</strong> Manifest version-pin reference; symlink rejected because committed symlinks to local paths dangle on clone/CI (pushback accepted).</span>
         </li>
         <li>
           <span class="q">FreshProof: <code>FEEDBACK_IMPLEMENTATION_COMPLETE.md</code> — archive or delete?</span>
@@ -1029,7 +1029,7 @@
         <li><strong>Jake audits the marketingskills subset:</strong> copywriting, copy-editing, marketing-psychology, onboarding, site-architecture, product-marketing, and seo-audit.</li>
       </ol>
 
-      <p style="margin-top: 28px; color: var(--muted); font-size: 13px;">This walkthrough is <code>ai-os-template/WALKTHROUGH.html</code>. If it drifts from the memo or a spec, the memo/spec wins — flag drift when you find it.</p>
+      <p style="margin-top: 28px; color: var(--muted); font-size: 13px;">This walkthrough is <code>ai-os/WALKTHROUGH.html</code>. If it drifts from the memo or a spec, the memo/spec wins — flag drift when you find it.</p>
     </section>
   </main>
 </div>

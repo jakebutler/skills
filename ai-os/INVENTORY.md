@@ -36,7 +36,7 @@
 
 ## Action items
 
-1. ~~Generalize the three codex-* skills~~ — done 2026-07-08; live in `ai-os-template/skills/`.
+1. ~~Generalize the three codex-* skills~~ — done 2026-07-08; live in `ai-os/skills/`.
 2. Instance manifests must bind the session-ritual roles to existing repo skills where
    they exist (Lower dB) and to the template workflows where they don't (FreshProof).
 3. Remove openspec, writing-plans/executing-plans, and bmad (D2) from any
@@ -46,7 +46,7 @@
    globally installed 2026-07-14 at `skills/glm-frontend-patch/`. The first identical
    slice experiment rejected GLM as the default: it exceeded ten minutes, while Terra
    and Composer passed. GLM remains experimental with Composer then Terra fallback.
-   Evidence: `ai-os-template/experiments/2026-07-14-frontend-route/`.
+   Evidence: `ai-os/experiments/2026-07-14-frontend-route/`.
 6. ~~Specify the local Fable consultation route~~ — done 2026-07-13 at
    `skills/fable-consultation/SKILL.template.md`. It uses authenticated Claude Code
    print mode, a strict ROI gate, one critique plus at most one follow-up, and

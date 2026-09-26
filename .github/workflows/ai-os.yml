@@ -3,21 +3,21 @@ name: AI OS template
 on:
   pull_request:
     paths:
-      - "ai-os-template/**"
-      - ".github/workflows/ai-os-template.yml"
+      - "ai-os/**"
+      - ".github/workflows/ai-os.yml"
   push:
     branches:
       - main
     paths:
-      - "ai-os-template/**"
-      - ".github/workflows/ai-os-template.yml"
+      - "ai-os/**"
+      - ".github/workflows/ai-os.yml"
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ai-os-template
+        working-directory: ai-os
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5

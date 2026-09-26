@@ -64,7 +64,7 @@
       "id": "repo-composer-frontend-slice",
       "kind": "repo-eval",
       "publishedAt": "2026-07-14",
-      "url": "https://github.com/jakebutler/skills/tree/main/ai-os-template/experiments/2026-07-14-frontend-route",
+      "url": "https://github.com/jakebutler/skills/tree/33ac937d846f882ef5f35e383c7b196db1bfcfa2/ai-os-template/experiments/2026-07-14-frontend-route",
       "supports": ["Composer completed the frozen frontend slice and passed deterministic and browser checks."],
       "limitations": "One bounded slice establishes provisional route viability, not general superiority."
     },

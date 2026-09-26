@@ -185,7 +185,7 @@ as still running.
 ## 9. Template layout
 
 ```
-ai-os-template/
+ai-os/
   README.md               — what this is, how to instantiate
   DESIGN-MEMO.md          — this file
   PRODUCT.md              — users, purpose, principles, and interface anti-references

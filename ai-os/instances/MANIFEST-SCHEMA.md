@@ -56,7 +56,7 @@ never `dev/active`. Absolute paths and `..` escapes are invalid.
 ## Routing runtime distribution (D3, revised 2026-07-24)
 
 The canonical registry and evidence ledger live in the template repo under
-`ai-os-template/routing/`. Instances vendor an explicit v0.8 snapshot so routing works
+`ai-os/routing/`. Instances vendor an explicit v0.8 snapshot so routing works
 without `AI_OS_HOME`, and record its source commit in the manifest. The human matrix
 may remain a version-pinned reference; the vendored JSON is the executable contract.
 
@@ -80,9 +80,9 @@ behavior with an explicit, reviewable update step instead of silent drift.
 ## Portable external bindings
 
 An instance may vendor detailed specs repo-locally or resolve them from a separate
-template checkout configured as `AI_OS_HOME=/path/to/ai-os-template`. Every manifest
+template checkout configured as `AI_OS_HOME=/path/to/ai-os`. Every manifest
 must also record a portable source URL, such as
-`https://github.com/jakebutler/skills/tree/main/ai-os-template`.
+`https://github.com/jakebutler/skills/tree/main/ai-os`.
 
 - Never write an author's absolute checkout path into an instantiated file.
 - Express shared paths as `${AI_OS_HOME}/workflows`, `${AI_OS_HOME}/commands`,
