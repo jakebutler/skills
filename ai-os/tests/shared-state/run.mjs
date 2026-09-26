@@ -91,7 +91,25 @@ const grantsMigration = await migrateAll("grants", 2);
 assert.equal(grantsMigration.merged, 1, "the legacy grant merges into the v2 grant");
 const merged = await run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker"));
 assert.deepEqual([...merged.grant.roles].sort(), ["coordinator", "worker"]);
-assert.equal((await migrateAll("grants", 50)).changed, 0, "migration is idempotent");
+const rerun = await migrateAll("grants", 50);
+assert.deepEqual([rerun.changed, rerun.merged], [0, 0], "reruns skip tombstones and are idempotent");
+
+// A revocation on the newer grant survives merging an active legacy grant.
+const revokedSubject = { subject: "revoked@m" };
+await run((tx) => tx.insert("grants", { table: "grants", subject: revokedSubject.subject, scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", roles: ["coordinator"], revoked: false, at: now }));
+const newerGrantId = await run((tx) => grantScope(tx, { subject: revokedSubject.subject, scope: { projectId: "legacy" }, roles: ["worker"], now }));
+await run((tx) => tx.patch(newerGrantId, { revoked: true }));
+await migrateAll("grants", 50);
+await assert.rejects(() => run((tx) => requireScope(tx, revokedSubject, { projectId: "legacy" }, "coordinator")), code(/forbidden/));
+
+// Batches are bounded by bytes as well as rows.
+for (let index = 0; index < 3; index += 1) {
+  await run((tx) => tx.insert("artifacts", { table: "artifacts", taskId: "legacy-task", scope: { projectId: "legacy" }, scopeKey: "stale", kind: "log", sha256: "a".repeat(64), bytes: 30_000, inline: "y".repeat(30_000), uri: null, recordedBy: "x", at: now }));
+}
+const firstBatch = await run((tx) => migrateScopeKeys(tx, { table: "artifacts", limit: 500, maxBytes: 40_000, now }));
+assert.equal(firstBatch.processed, 1, "a large record fills the byte budget");
+assert.equal(firstBatch.done, false);
+assert.equal((await migrateAll("artifacts", 500)).changed, 2, "the rest continues from the cursor");
 await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "secrets", now })), code(/invalid-request/));
 await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "grants", limit: 10_000, now })), code(/invalid-request/));
 
@@ -108,6 +126,11 @@ await assert.rejects(() => run((tx) => createTask(tx, coordinator, { scope: scop
 await assert.rejects(() => run((tx) => getTask(tx, outsider, taskId)), code(/forbidden/));
 await assert.rejects(() => run((tx) => getTask(tx, evaluator, taskId)), code(/forbidden/));
 await assert.rejects(() => run((tx) => requireScope(tx, workerA, { ...scopeA, audience: "evaluator" }, null)), code(/forbidden/));
+
+// Between table migrations, assignment finds the worker's grant by structured scope.
+const halfTask = await run((tx) => createTask(tx, coordinator, { scope: scopeA, title: "half-migrated", idempotencyKey: "create-half", now }));
+await run((tx) => tx.patch(halfTask.taskId, { scopeKey: "legacy-format-key" }));
+assert.ok((await run((tx) => assignTask(tx, coordinator, { taskId: halfTask.taskId, subject: workerA.subject, sessionId: "sh", now }))).revision);
 
 // Claims need a coordinator assignment of this worker session.
 await assert.rejects(() => run((tx) => claimTask(tx, workerA, { taskId, expectedRevision: 1, sessionId: "sa", leaseMs: 60_000, idempotencyKey: "claim-early", now })), code(/forbidden/));

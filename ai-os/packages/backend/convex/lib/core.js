@@ -69,7 +69,7 @@ const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "de
 // Each call handles at most `limit` records of one table in creation order and
 // returns a cursor; keys are recomputed from each record's stored scope. A grant
 // that would collide with an existing grant for the same subject is merged into it.
-export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, now }) {
+export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, maxBytes = 4 * 1024 * 1024, now }) {
   if (!SCOPED_TABLES.includes(table)) throw new StateError("invalid-request", `unknown table ${table}`);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new StateError("invalid-request", "limit must be 1..500");
   const batch = await db
@@ -78,7 +78,15 @@ export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, now
     .take(limit);
   let changed = 0;
   let merged = 0;
+  let bytes = 0;
+  let processed = 0;
   for (const record of batch) {
+    // Bound the batch by data volume too; the cursor resumes at the next record.
+    const size = JSON.stringify(record).length;
+    if (processed > 0 && bytes + size > maxBytes) break;
+    bytes += size;
+    processed += 1;
+    if (String(record.scopeKey).includes("#merged:")) continue; // tombstone from an earlier run
     const key = scopeKey(record.scope);
     if (record.scopeKey === key) continue;
     if (table === "grants") {
@@ -87,7 +95,11 @@ export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, now
         .withIndex("by_subject_scope", (q) => q.eq("subject", record.subject).eq("scopeKey", key))
         .unique();
       if (existing && existing._id !== record._id) {
-        await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...(record.revoked ? [] : record.roles)])], revoked: existing.revoked && record.revoked });
+        // The grant issued under the new key is newer: its revocation stands, and a
+        // revoked legacy grant contributes nothing.
+        if (!existing.revoked && !record.revoked) {
+          await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...record.roles])] });
+        }
         await db.patch(record._id, { revoked: true, scopeKey: `${key}#merged:${record._id}` });
         merged += 1;
         continue;
@@ -96,8 +108,9 @@ export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, now
     await db.patch(record._id, { scopeKey: key });
     changed += 1;
   }
-  const done = batch.length < limit;
-  return { table, changed, merged, done, nextCursor: batch.length ? batch.at(-1)._creationTime : cursor, version: SCOPE_KEY_VERSION, at: now };
+  const done = processed === batch.length && batch.length < limit;
+  const nextCursor = processed ? batch[processed - 1]._creationTime : cursor;
+  return { table, changed, merged, processed, done, nextCursor, version: SCOPE_KEY_VERSION, at: now };
 }
 
 export async function requireScope(db, principal, scope, role) {
@@ -209,7 +222,7 @@ export async function assignTask(db, principal, { taskId, subject, sessionId, no
   if (!subject || !sessionId) throw new StateError("invalid-request", "assignment needs a subject and session");
   const grant = await db
     .query("grants")
-    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", task.scopeKey))
+    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", scopeKey(task.scope)))
     .unique();
   if (!grant || grant.revoked || !grant.roles.includes("worker")) throw new StateError("forbidden", "assignee lacks a worker grant for this scope");
   await db.patch(taskId, { assignment: { subject, sessionId, by: principal.subject, at: now }, revision: task.revision + 1, updatedAt: now });
