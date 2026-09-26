@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import { observeIdentity } from "./families.mjs";
 import { checkDelegatedRoute, relevantFamilies, reviewEligibility } from "./policy.mjs";
-import { resolveScope } from "./reader.mjs";
+// Adjacent-source expansions are read from the frozen commit, never the live tree.
+const EXPANSION_EXCLUDES = [/(^|\/)\.env(\.|$)/, /(^|\/)\.git(\/|$)/, /\.(?:pem|key|p12)$/, /(^|\/)evaluator-only(\/|$)/];
 
 // Required outside-family review of one frozen candidate.
 export const REVIEW_STATUSES = Object.freeze(["no-findings", "findings", "incomplete", "failed", "timeout", "ineligible"]);
@@ -45,7 +46,9 @@ export function buildReviewPacket(candidate, { checks = [], contracts = [], expa
     patchHash: candidate.patchHash,
     changedFiles: candidate.changedFiles,
     acceptance: candidate.acceptance,
-    checks: checks.map(({ command, exitCode, outputExcerpt = "" }) => ({ command, exitCode, outputExcerpt: String(outputExcerpt).slice(0, 4_000) })),
+    headCommit: candidate.headCommit,
+    headTree: candidate.headTree,
+    checks: checks.map(({ command, exitCode, headTree = null, outputExcerpt = "" }) => ({ command, exitCode, headTree, outputExcerpt: String(outputExcerpt).slice(0, 4_000) })),
     contracts,
     expansionBudgetFiles,
   };
@@ -105,7 +108,23 @@ function reviewMessages(packet, expansions) {
   ];
 }
 
-function parseReview(content) {
+function readFrozen(repoRoot, commit, files) {
+  const entries = [];
+  for (const file of files) {
+    if (typeof file !== "string" || !file || file.startsWith("/") || file.split("/").includes("..")) continue;
+    if (EXPANSION_EXCLUDES.some((pattern) => pattern.test(file))) continue;
+    let text;
+    try {
+      text = git(repoRoot, "show", `${commit}:${file}`);
+    } catch {
+      continue;
+    }
+    entries.push({ path: file, lines: text.split("\n") });
+  }
+  return entries;
+}
+
+function parseReview(content, packet) {
   let parsed;
   try {
     parsed = JSON.parse(content ?? "");
@@ -118,8 +137,14 @@ function parseReview(content) {
   if (parsed.verdict === "findings" && parsed.findings.length === 0) return { ok: false, problem: "findings verdict without findings" };
   if (parsed.verdict === "no-findings" && parsed.findings.length > 0) return { ok: false, problem: "no-findings verdict with findings" };
   for (const finding of parsed.findings) {
-    if (!SEVERITIES.includes(finding?.severity) || !finding.path || !finding.failure) return { ok: false, problem: "finding lacks severity, path or failure" };
+    if (!SEVERITIES.includes(finding?.severity) || !finding.path || !finding.failure || !finding.title) {
+      return { ok: false, problem: "finding lacks severity, title, path or failure" };
+    }
   }
+  // A review must show it covered every changed file; an empty verdict is not evidence.
+  const reviewed = Array.isArray(parsed.coverage?.filesReviewed) ? parsed.coverage.filesReviewed : [];
+  const missing = packet.changedFiles.filter((file) => !reviewed.includes(file));
+  if (missing.length) return { ok: false, problem: `coverage omits changed files: ${missing.join(", ")}`, partial: parsed };
   return { ok: true, parsed };
 }
 
@@ -138,8 +163,22 @@ export function verifyReceipt(result) {
 
 // route = { host, provider, purpose, model, identity (expected, from catalog) }
 export async function runReview({ policy, provenance, route, transport, packet, repoRoot, signal, maxExpansionRounds = 1 }) {
-  const base = { candidateId: packet.candidateId, packetHash: sha256(packet), requestedModel: route.model, reviewer: null, findings: [], coverage: null, expansions: [] };
+  const base = {
+    candidateId: packet.candidateId,
+    headTree: packet.headTree ?? null,
+    patchHash: packet.patchHash,
+    packetHash: sha256(packet),
+    requestedModel: route.model,
+    reviewer: null,
+    findings: [],
+    coverage: null,
+    expansions: [],
+  };
   const finish = (fields) => sealReceipt({ ...base, ...fields });
+  // The packet must carry exactly the frozen patch it claims to.
+  if (typeof packet.patch !== "string" || sha256(packet.patch) !== packet.patchHash || !packet.headCommit || !packet.headTree) {
+    return finish({ status: "failed", problems: ["packet patch does not match its frozen candidate identity"] });
+  }
   const eligibility = reviewEligibility(provenance, route.identity, { purpose: route.purpose });
   const routeCheck = checkDelegatedRoute(policy, { role: "review", route });
   if (!eligibility.eligible || !routeCheck.ok) {
@@ -170,13 +209,21 @@ export async function runReview({ policy, provenance, route, transport, packet, 
       return finish({ ...common, status: "timeout", problems: [response.error?.message ?? response.status] });
     }
     if (response.status !== "completed") return finish({ ...common, status: "failed", problems: [response.error?.message ?? `review ${response.status}`] });
-    // The model that actually answered must itself be an eligible reviewer.
+    // The model that actually answered must itself be an eligible, in-profile reviewer.
     const observedEligibility = reviewEligibility(provenance, observed, { purpose: route.purpose });
-    if (!observedEligibility.eligible) {
-      return finish({ ...common, status: "ineligible", problems: ["observed reviewer identity is not eligible", ...observedEligibility.blockers] });
+    const observedRoute = checkDelegatedRoute(policy, { role: "review", route: { ...route, identity: observed } });
+    if (!observedEligibility.eligible || !observedRoute.ok) {
+      return finish({
+        ...common,
+        status: "ineligible",
+        problems: ["observed reviewer identity is not eligible", ...(observedEligibility.blockers ?? []), ...(observedRoute.reasons ?? [])],
+      });
     }
-    const parsed = parseReview(response.content);
-    if (!parsed.ok) return finish({ ...common, status: "incomplete", problems: [parsed.problem] });
+    const parsed = parseReview(response.content, packet);
+    if (!parsed.ok) {
+      // Keep any defects it did report; incomplete coverage does not erase them.
+      return finish({ ...common, status: "incomplete", problems: [parsed.problem], findings: parsed.partial?.findings ?? [] });
+    }
     const review = parsed.parsed;
     if (review.candidateId !== packet.candidateId) {
       return finish({ ...common, status: "incomplete", problems: ["review answered a different candidate"] });
@@ -185,7 +232,7 @@ export async function runReview({ policy, provenance, route, transport, packet, 
     const fresh = requested.filter((file) => !expansions.some((entry) => entry.path === file));
     if (fresh.length && round < maxExpansionRounds) {
       const allowed = fresh.slice(0, Math.max(0, packet.expansionBudgetFiles - expansions.length));
-      const { resolved } = resolveScope(repoRoot, allowed.map((file) => ({ path: file })));
+      const resolved = readFrozen(repoRoot, packet.headCommit, allowed);
       expansions.push(...resolved);
       if (resolved.length) continue;
     }
@@ -201,12 +248,17 @@ export async function runReview({ policy, provenance, route, transport, packet, 
   }
 }
 
+// Exact identity: distinct defects are never merged, so resolving one cannot hide another.
+export function findingId(finding) {
+  return `${finding.path}:${finding.line}:${String(finding.title).trim().toLowerCase()}`;
+}
+
 // Collapse the same failure reported by several reviewers.
 export function dedupeFindings(reviews) {
   const groups = new Map();
   for (const review of reviews) {
     for (const finding of review.findings ?? []) {
-      const key = `${finding.path}:${Math.floor((finding.line ?? 0) / 5)}:${String(finding.failure).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 60)}`;
+      const key = findingId(finding);
       const group = groups.get(key);
       if (group) {
         group.reportedBy.push(review.reviewer?.observedModel ?? null);
@@ -224,19 +276,25 @@ export function dedupeFindings(reviews) {
 export function readiness({ provenance, candidate, checks = [], reviews = [], resolvedFindings = [], scores = null }) {
   const blockers = [];
   if (!checks.length) blockers.push("no deterministic checks recorded");
-  for (const check of checks) if (check.exitCode !== 0) blockers.push(`check failed: ${check.command} (exit ${check.exitCode})`);
+  for (const check of checks) {
+    if (check.headTree !== candidate.headTree) blockers.push(`check ${check.command} did not run on this candidate tree`);
+    else if (check.exitCode !== 0) blockers.push(`check failed: ${check.command} (exit ${check.exitCode})`);
+  }
   const relevant = relevantFamilies(provenance);
-  const qualifying = reviews.filter((review) => {
-    if (!verifyReceipt(review)) return false;
-    if (review.candidateId !== candidate.id) return false;
+  const forCandidate = reviews.filter(
+    (review) => verifyReceipt(review) && review.candidateId === candidate.id && review.headTree === candidate.headTree && review.patchHash === candidate.patchHash,
+  );
+  const qualifying = forCandidate.filter((review) => {
     if (!["no-findings", "findings"].includes(review.status)) return false;
     if (!review.reviewer?.verified) return false;
     // Re-check against current provenance: later authorship can disqualify it.
     return review.reviewer.families.every((family) => family !== "unknown" && !relevant.has(family));
   });
   if (!qualifying.length) blockers.push("no valid outside-family review of this exact candidate");
-  const open = dedupeFindings(qualifying).filter(
-    (finding) => ["P0", "P1"].includes(finding.severity) && !resolvedFindings.includes(`${finding.path}:${finding.line}:${finding.title}`),
+  // Blocking defects from any receipt-valid review of this candidate stay open until
+  // resolved, including those reported by an incomplete or later-disqualified review.
+  const open = dedupeFindings(forCandidate).filter(
+    (finding) => ["P0", "P1"].includes(finding.severity) && !resolvedFindings.includes(findingId(finding)),
   );
   for (const finding of open) blockers.push(`unresolved ${finding.severity}: ${finding.title}`);
   return {

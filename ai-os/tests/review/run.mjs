@@ -9,6 +9,7 @@ import {
   createDoTransport,
   createProvenance,
   dedupeFindings,
+  findingId,
   DEFAULT_POLICY,
   freezeCandidate,
   observeIdentity,
@@ -50,7 +51,17 @@ const server = await startFakeDoServer({
   scenarios: {
     "rv-clean": (body) => reply("kimi-k3", clean(body)),
     "rv-p1": (body) => reply("kimi-k3", { ...clean(body), verdict: "findings", findings: [p1] }),
-    "rv-p1-dup": (body) => reply("kimi-k3-0905", { ...clean(body), verdict: "findings", findings: [{ ...p1, severity: "P0", line: 3 }] }),
+    "rv-p1-dup": (body) => reply("kimi-k3-0905", { ...clean(body), verdict: "findings", findings: [{ ...p1, severity: "P0" }] }),
+    "rv-p1-nearby": (body) => reply("kimi-k3", { ...clean(body), verdict: "findings", findings: [{ ...p1, line: 3, title: "second defect" }] }),
+    "rv-p1-incomplete": (body) => reply("kimi-k3", { ...clean(body), verdict: "findings", findings: [p1], coverage: { filesReviewed: [] } }),
+    "rv-nocoverage": (body) => reply("kimi-k3", { candidateId: candidateOf(body), verdict: "no-findings", findings: [], coverage: {}, needsExpansion: [] }),
+    "rv-claude": (body) => reply("claude-haiku-5", clean(body)),
+    "rv-echo-expansion": (body) => {
+      const content = body.messages[1].content;
+      return content.includes("Expanded sources")
+        ? reply("kimi-k3", { ...clean(body), coverage: { filesReviewed: ["src/api.ts", content.includes("UNCOMMITTED") ? "LIVE-TREE-LEAK" : "src/contract.ts"] } })
+        : reply("kimi-k3", { ...clean(body), needsExpansion: [{ path: "src/contract.ts", reason: "callee" }, { path: ".env", reason: "sneaky" }] });
+    },
     "rv-expand": (body) => {
       const expanded = body.messages[1].content.includes("Expanded sources");
       return expanded
@@ -80,7 +91,7 @@ try {
   const candidate = freezeCandidate({ repoRoot: repo, base, policy, guidance: ["tdd"], acceptance });
   assert.match(candidate.id, /^cand-[0-9a-f]{32}$/);
   assert.deepEqual(candidate.changedFiles, ["src/api.ts"]);
-  const checks = [{ command: "npm test", exitCode: 0, outputExcerpt: "3 passed" }];
+  const checks = [{ command: "npm test", exitCode: 0, headTree: candidate.headTree, outputExcerpt: "3 passed" }];
   const packet = buildReviewPacket(candidate, { checks, contracts: ["src/contract.ts: non-negative cents"] });
   assert.throws(() => buildReviewPacket(candidate, { authorSummary: "trust me, it is fine" }), /raw evidence only/);
   assert.throws(() => buildReviewPacket(candidate, { checks: [{ command: "npm test" }] }), /exit code/);
@@ -99,6 +110,38 @@ try {
   assert.equal(server.requests.at(-1).body.response_format.json_schema.schema.required.length, REVIEW_SCHEMA.required.length);
   assert.ok(!server.requests.at(-1).body.messages[1].content.includes("trust me"));
   assert.deepEqual(readiness({ provenance, candidate, checks, reviews: [passed], scores: { model: 4, human: 4 } }).ready, true);
+
+  // The packet must carry exactly the frozen patch.
+  const tampered = await runReview({ policy, provenance, route: route("rv-clean"), transport, packet: { ...packet, patch: "" }, repoRoot: repo });
+  assert.equal(tampered.status, "failed");
+  assert.match(tampered.problems[0], /frozen candidate identity/);
+
+  // A substituted out-of-profile model cannot review, even if its family is outside.
+  const substituted = await review("rv-claude");
+  assert.equal(substituted.status, "ineligible");
+  assert.match(substituted.problems.join(), /anthropic is excluded/);
+
+  // Hollow no-findings output without coverage of the changed files is incomplete.
+  assert.equal((await review("rv-nocoverage")).status, "incomplete");
+
+  // Checks must have run on this exact tree.
+  const staleChecks = readiness({ provenance, candidate, checks: [{ command: "npm test", exitCode: 0, headTree: "0".repeat(40) }], reviews: [passed] });
+  assert.equal(staleChecks.ready, false);
+  assert.match(staleChecks.blockers.join(), /did not run on this candidate tree/);
+
+  // A P1 reported by an incomplete review stays blocking beside a clean review.
+  const incompleteP1 = await review("rv-p1-incomplete");
+  assert.equal(incompleteP1.status, "incomplete");
+  assert.equal(incompleteP1.findings.length, 1);
+  assert.equal(readiness({ provenance, candidate, checks, reviews: [passed, incompleteP1] }).ready, false);
+
+  // Expansions come from the frozen commit, never the live working tree or excluded files.
+  fs.appendFileSync(path.join(repo, "src/contract.ts"), "// UNCOMMITTED live-tree edit\n");
+  const frozenExpansion = await review("rv-echo-expansion");
+  assert.deepEqual(frozenExpansion.expansions, ["src/contract.ts"]);
+  assert.ok(frozenExpansion.coverage.filesReviewed.includes("src/contract.ts"));
+  assert.ok(!JSON.stringify(server.requests.at(-1).body).includes("UNCOMMITTED"));
+  git("checkout", "--", "src/contract.ts");
 
   // Same-family and unknown reviewers cannot satisfy review, before or after dispatch.
   const before = chatCount();
@@ -138,13 +181,17 @@ try {
   assert.equal(merged.length, 1);
   assert.equal(merged[0].severity, "P0");
   assert.equal(merged[0].reportedBy.length, 2);
+  const nearby = await review("rv-p1-nearby");
+  assert.equal(dedupeFindings([first, nearby]).length, 2, "distinct nearby defects are not merged");
+  const partlyResolved = readiness({ provenance, candidate, checks, reviews: [first, nearby], resolvedFindings: [findingId(p1)] });
+  assert.equal(partlyResolved.ready, false, "resolving one defect does not hide the other");
 
   // Forged, stale or wrong-candidate receipts fail readiness.
   const forged = { ...first, status: "no-findings", findings: [] };
   assert.equal(verifyReceipt(forged), false);
   assert.equal(readiness({ provenance, candidate, checks, reviews: [forged] }).ready, false);
   assert.equal(verifyReceipt(sealReceipt({ ...forged })), true, "only the sealing step produces a valid receipt");
-  assert.equal(readiness({ provenance, candidate, checks: [{ command: "npm test", exitCode: 1 }], reviews: [passed] }).ready, false);
+  assert.equal(readiness({ provenance, candidate, checks: [{ command: "npm test", exitCode: 1, headTree: candidate.headTree }], reviews: [passed] }).ready, false);
   assert.match(readiness({ provenance, candidate, checks: [], reviews: [passed] }).blockers.join(), /no deterministic checks/);
 
   // Unchanged candidate reuses evidence; changed code or a new base is a new candidate.
@@ -155,7 +202,7 @@ try {
   const repaired = freezeCandidate({ repoRoot: repo, base, policy, guidance: ["tdd"], acceptance });
   assert.notEqual(repaired.id, candidate.id);
   assert.equal(reviewReusable(passed, repaired), false);
-  assert.equal(readiness({ provenance, candidate: repaired, checks, reviews: [passed] }).ready, false);
+  assert.equal(readiness({ provenance, candidate: repaired, checks: [{ ...checks[0], headTree: repaired.headTree }], reviews: [passed] }).ready, false);
   assert.notEqual(freezeCandidate({ repoRoot: repo, base, policy: { ...policy, profile: "do-open-only" }, guidance: ["tdd"], acceptance }).id, repaired.id);
 
   // A reviewer family that later authors code loses its prior review.
