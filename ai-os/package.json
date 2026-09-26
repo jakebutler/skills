@@ -12,7 +12,7 @@
     "skills:validate": "node scripts/skill-registry.mjs validate",
     "pack:runtime": "node scripts/pack-runtime.mjs",
     "test:backend": "npm ci --prefix packages/backend --no-audit --no-fund && npm test --prefix packages/backend",
-    "test:lab": "npm ci --prefix lab/evaluator-tools --no-audit --no-fund && node tests/lab-fixtures/run.mjs",
+    "test:lab": "npm ci --prefix lab/evaluator-tools --no-audit --no-fund && node tests/lab-fixtures/run.mjs && node tests/m1-categories/run.mjs",
     "build:proof-harness-index": "node scripts/build-proof-harness-invariant-index.mjs",
     "extract:proof-harness-invariant": "node scripts/extract-proof-harness-invariant.mjs",
     "hash:proof-harness": "node scripts/hash-proof-harness-packet.mjs",

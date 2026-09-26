@@ -4,15 +4,50 @@
   "category": "persistent-backend",
   "stage": "build",
   "description": "Articles API (declared RealWorld subset) with SQLite persistence, auth, ownership, paging and our idempotency/slug requirements.",
-  "protectedPaths": ["package.json"],
-  "limits": { "wallMs": 120000 },
+  "protectedPaths": [
+    "package.json"
+  ],
+  "limits": {
+    "wallMs": 120000
+  },
   "checks": [
     {
       "name": "api-contract",
-      "command": ["node", "--test", "--test-reporter=tap", "--test-concurrency=1", ".eval/**/*.test.mjs"],
+      "command": [
+        "node",
+        "--test",
+        "--test-reporter=tap",
+        "--test-concurrency=1",
+        ".eval/**/*.test.mjs"
+      ],
       "timeoutMs": 90000,
       "minTests": 10,
       "countPattern": "^# tests (\\d+)"
     }
-  ]
+  ],
+  "coordinator": {
+    "note": "Trusted coordinator settings: permitted write paths and shallow public checks run by the coordinator. Hidden evaluator tests stay separate.",
+    "permittedPaths": [
+      "src/**"
+    ],
+    "focusedChecks": [
+      {
+        "command": [
+          "node",
+          "--check",
+          "src/server.mjs"
+        ],
+        "timeoutMs": 10000
+      },
+      {
+        "command": [
+          "node",
+          "--no-warnings",
+          "-e",
+          "const {spawn}=require('child_process');const c=spawn(process.execPath,['--no-warnings','src/server.mjs'],{env:{...process.env,PORT:'0',DB_PATH:require('os').tmpdir()+'/m1-smoke-'+process.pid+'.db',JWT_SECRET:'s'}});c.stdout.on('data',async d=>{const m=/listening (\\d+)/.exec(String(d));if(!m)return;const r=await fetch('http://127.0.0.1:'+m[1]+'/api/articles');c.kill();process.exit(r.status===200?0:1)});setTimeout(()=>{c.kill();process.exit(2)},8000)"
+        ],
+        "timeoutMs": 15000
+      }
+    ]
+  }
 }

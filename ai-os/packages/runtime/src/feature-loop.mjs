@@ -272,7 +272,7 @@ export async function runFeatureLoop({
         finalReport.localCheckpoint = stored.localRecovery;
       }
     }
-    finalReport.candidate = candidate ? { id: candidate.id, headTree: candidate.headTree, patchHash: candidate.patchHash, changedFiles: candidate.changedFiles } : null;
+    finalReport.candidate = candidate ? { id: candidate.id, baseCommit: candidate.baseCommit, headTree: candidate.headTree, patch: candidate.patch, patchHash: candidate.patchHash, changedFiles: candidate.changedFiles } : null;
     finalReport.checkpoint = checkpoint;
     return finalReport;
   }

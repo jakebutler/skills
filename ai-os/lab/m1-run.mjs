@@ -1,0 +1,58 @@
+// M1 on a lab task: the complete Codex + DO feature loop on an isolated scaffold,
+// then grading of the frozen candidate in the clean evaluator (hidden tests).
+// Loop readiness (checks + required review) and task success (evaluator) are
+// reported separately: one never stands in for the other.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { buildWorkerPacket, runFeatureLoop } from "../packages/runtime/src/index.mjs";
+import { evaluate, loadTask, prepareCandidate } from "./runner.mjs";
+
+export async function runLabTask({ taskDir, root, trial, loop }) {
+  const task = loadTask(taskDir);
+  const coordinator = task.manifest.coordinator;
+  if (!coordinator) throw new Error(`${task.identity.id} has no coordinator settings`);
+  const scaffold = prepareCandidate(task, { root, trial });
+  const brief = fs.readFileSync(`${taskDir}/instruction.md`, "utf8");
+  const packet = buildWorkerPacket({
+    goal: brief,
+    contract: "The brief is the full contract. Protected files must not change.",
+    exclusions: [`do not modify ${task.manifest.protectedPaths.join(", ")}`],
+    permittedPaths: coordinator.permittedPaths,
+    focusedChecks: coordinator.focusedChecks,
+    limits: { wallMs: task.manifest.limits.wallMs },
+    stopConditions: ["the brief is contradictory or requires network access"],
+  });
+  const report = await runFeatureLoop({
+    ...loop,
+    task: { id: task.identity.id, scope: scaffold.namespace.scope, title: task.identity.id, acceptance: [`hidden evaluator for ${task.identity.id}@${task.identity.version}`] },
+    packet,
+    sourceRepo: scaffold.dir,
+    baseCommit: scaffold.baseCommit,
+    root,
+  });
+  let evaluation = null;
+  if (report.status === "ready" && report.candidate) {
+    const submission = {
+      taskId: task.identity.id,
+      taskDigest: task.identity.taskDigest,
+      participantHash: task.identity.participantHash,
+      baseTree: scaffold.baseTree,
+      headTree: report.candidate.headTree,
+      patch: report.candidate.patch,
+      patchHash: crypto.createHash("sha256").update(report.candidate.patch).digest("hex"),
+      files: report.candidate.changedFiles,
+    };
+    evaluation = evaluate(task, submission, { root });
+  }
+  return {
+    taskId: task.identity.id,
+    category: task.manifest.category,
+    // Development-smoke exposure: this task version is no longer untouched for
+    // formal comparisons and must be tracked as seen.
+    exposure: { taskId: task.identity.id, taskDigest: task.identity.taskDigest, trial: trial ?? null, kind: "development-smoke" },
+    loopStatus: report.status,
+    blockers: report.blockers,
+    evaluation: evaluation ? { status: evaluation.status, checks: evaluation.checks.map(({ name, tests, passed, exitCode }) => ({ name, tests, passed, exitCode })), problems: evaluation.problems } : null,
+    report,
+  };
+}

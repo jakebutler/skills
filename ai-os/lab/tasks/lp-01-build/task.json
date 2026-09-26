@@ -4,16 +4,49 @@
   "category": "landing-page",
   "stage": "build",
   "description": "Static SaaS landing page from supplied copy and tokens: hero, features, pricing toggle, FAQ, mobile nav, signup states; checked in a real browser.",
-  "protectedPaths": ["package.json", "server.mjs", "public/copy.json", "public/tokens.css"],
-  "evaluatorTools": ["playwright-core"],
-  "limits": { "wallMs": 180000 },
+  "protectedPaths": [
+    "package.json",
+    "server.mjs",
+    "public/copy.json",
+    "public/tokens.css"
+  ],
+  "evaluatorTools": [
+    "playwright-core"
+  ],
+  "limits": {
+    "wallMs": 180000
+  },
   "checks": [
     {
       "name": "browser-behavior",
-      "command": ["node", "--test", "--test-reporter=tap", "--test-concurrency=1", ".eval/**/*.test.mjs"],
+      "command": [
+        "node",
+        "--test",
+        "--test-reporter=tap",
+        "--test-concurrency=1",
+        ".eval/**/*.test.mjs"
+      ],
       "timeoutMs": 150000,
       "minTests": 8,
       "countPattern": "^# tests (\\d+)"
     }
-  ]
+  ],
+  "coordinator": {
+    "note": "Trusted coordinator settings: permitted write paths and shallow public checks run by the coordinator. Hidden evaluator tests stay separate.",
+    "permittedPaths": [
+      "public/index.html",
+      "public/*.js",
+      "public/*.css"
+    ],
+    "focusedChecks": [
+      {
+        "command": [
+          "node",
+          "-e",
+          "const h=require('fs').readFileSync('public/index.html','utf8');process.exit(/id=\"signup\"/.test(h)&&/<script/.test(h)?0:1)"
+        ],
+        "timeoutMs": 10000
+      }
+    ]
+  }
 }

@@ -31,6 +31,15 @@ if (scenario === "spawn-grandchild") {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   fs.writeFileSync(process.env.FAKE_OPENCODE_PIDFILE, String(child.pid));
   setTimeout(() => {}, 60_000);
+} else if (scenario === "overlay") {
+  // Stands in for a model's edits: copy a prepared file tree into the workspace.
+  fs.cpSync(process.env.FAKE_OVERLAY_DIR, dir, { recursive: true });
+  emit({ type: "tool_use", part: { tool: "edit", state: { status: "completed", input: { filePath: "overlay" }, output: "ok" } } });
+  finish("tool-calls");
+  emit({ type: "step_start", part: { type: "step-start", snapshot: "snap" } });
+  emit({ type: "text", part: { type: "text", text: "Done." } });
+  finish("stop");
+  process.exit(0);
 } else if (scenario === "hang") {
   setTimeout(() => {}, 60_000);
 } else if (scenario === "error") {

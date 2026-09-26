@@ -4,15 +4,40 @@
   "category": "agent-pipeline",
   "stage": "build",
   "description": "Ingest, dedupe, retrieve, extract, brief with validated citations, contested topics and resumable persisted state; scripted-model orchestration tests.",
-  "protectedPaths": ["package.json"],
-  "limits": { "wallMs": 120000 },
+  "protectedPaths": [
+    "package.json"
+  ],
+  "limits": {
+    "wallMs": 120000
+  },
   "checks": [
     {
       "name": "orchestration-with-scripted-model",
-      "command": ["node", "--test", "--test-reporter=tap", ".eval/**/*.test.mjs"],
+      "command": [
+        "node",
+        "--test",
+        "--test-reporter=tap",
+        ".eval/**/*.test.mjs"
+      ],
       "timeoutMs": 60000,
       "minTests": 7,
       "countPattern": "^# tests (\\d+)"
     }
-  ]
+  ],
+  "coordinator": {
+    "note": "Trusted coordinator settings: permitted write paths and shallow public checks run by the coordinator. Hidden evaluator tests stay separate.",
+    "permittedPaths": [
+      "src/**"
+    ],
+    "focusedChecks": [
+      {
+        "command": [
+          "node",
+          "-e",
+          "import('./src/pipeline.mjs').then(m=>process.exit(typeof m.runPipeline==='function'?0:1))"
+        ],
+        "timeoutMs": 10000
+      }
+    ]
+  }
 }
