@@ -1,0 +1,6 @@
+{
+  "name": "ai-os-lab-evaluator-tools",
+  "private": true,
+  "description": "Evaluator-only tooling. Never mounted into candidate workspaces.",
+  "dependencies": { "playwright-core": "1.63.0" }
+}

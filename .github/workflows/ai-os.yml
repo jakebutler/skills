@@ -28,3 +28,4 @@ jobs:
       - run: node scripts/ai-os-doctor.mjs --json
       - run: npm run test:proof-harness
       - run: npm run test:backend
+      - run: npm run test:lab

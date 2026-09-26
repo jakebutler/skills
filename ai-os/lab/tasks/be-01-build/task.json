@@ -1,0 +1,18 @@
+{
+  "id": "be-01-build",
+  "version": "1",
+  "category": "persistent-backend",
+  "stage": "build",
+  "description": "Articles API (declared RealWorld subset) with SQLite persistence, auth, ownership, paging and our idempotency/slug requirements.",
+  "protectedPaths": ["package.json"],
+  "limits": { "wallMs": 120000 },
+  "checks": [
+    {
+      "name": "api-contract",
+      "command": ["node", "--test", "--test-reporter=tap", "--test-concurrency=1", ".eval/**/*.test.mjs"],
+      "timeoutMs": 90000,
+      "minTests": 10,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}

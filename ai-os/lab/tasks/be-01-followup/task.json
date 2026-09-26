@@ -1,0 +1,19 @@
+{
+  "id": "be-01-followup",
+  "version": "1",
+  "category": "persistent-backend",
+  "stage": "follow-up",
+  "follows": "be-01-build",
+  "description": "Add article summaries through an idempotent, data-preserving in-place migration.",
+  "protectedPaths": ["package.json"],
+  "limits": { "wallMs": 120000 },
+  "checks": [
+    {
+      "name": "migration-and-regression",
+      "command": ["node", "--test", "--test-reporter=tap", "--test-concurrency=1", ".eval/**/*.test.mjs"],
+      "timeoutMs": 90000,
+      "minTests": 5,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}

@@ -188,7 +188,14 @@ export function evaluate(loadedTask, submission, { root = os.tmpdir(), keep = fa
         cwd: dir,
         encoding: "utf8",
         timeout: Math.min(check.timeoutMs, remaining),
-        env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: "", NO_PROXY: "*" },
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          NODE_OPTIONS: "",
+          NO_PROXY: "*",
+          // Evaluator-only tooling (e.g. a browser driver) lives outside the candidate tree.
+          ...(task.manifest.evaluatorTools?.length ? { AI_OS_EVAL_TOOLS: path.resolve(import.meta.dirname, "evaluator-tools/node_modules") } : {}),
+        },
         maxBuffer: 16 * 1024 * 1024,
       });
       const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;

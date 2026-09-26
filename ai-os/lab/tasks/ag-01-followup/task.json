@@ -1,0 +1,19 @@
+{
+  "id": "ag-01-followup",
+  "version": "1",
+  "category": "agent-pipeline",
+  "stage": "follow-up",
+  "follows": "ag-01-build",
+  "description": "Add observation confidence with a v1->v2 saved-state migration that preserves recovery behavior.",
+  "protectedPaths": ["package.json"],
+  "limits": { "wallMs": 120000 },
+  "checks": [
+    {
+      "name": "schema-change-and-recovery",
+      "command": ["node", "--test", "--test-reporter=tap", ".eval/**/*.test.mjs"],
+      "timeoutMs": 60000,
+      "minTests": 4,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}

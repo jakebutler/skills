@@ -1,0 +1,18 @@
+{
+  "id": "ag-01-build",
+  "version": "1",
+  "category": "agent-pipeline",
+  "stage": "build",
+  "description": "Ingest, dedupe, retrieve, extract, brief with validated citations, contested topics and resumable persisted state; scripted-model orchestration tests.",
+  "protectedPaths": ["package.json"],
+  "limits": { "wallMs": 120000 },
+  "checks": [
+    {
+      "name": "orchestration-with-scripted-model",
+      "command": ["node", "--test", "--test-reporter=tap", ".eval/**/*.test.mjs"],
+      "timeoutMs": 60000,
+      "minTests": 7,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}

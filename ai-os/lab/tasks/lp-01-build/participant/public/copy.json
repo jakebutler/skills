@@ -1,0 +1,30 @@
+{
+  "product": "Tidewater",
+  "nav": ["Features", "Pricing", "FAQ"],
+  "hero": {
+    "headline": "Ship reports your team actually reads",
+    "subheadline": "Tidewater turns raw metrics into a weekly brief with sources, owners and next steps.",
+    "cta": "Join the waitlist"
+  },
+  "features": [
+    { "title": "Sourced by default", "description": "Every number links back to the query that produced it." },
+    { "title": "Owners, not dashboards", "description": "Each insight names who acts on it and by when." },
+    { "title": "Quiet when nothing changed", "description": "No brief is sent in a week without a meaningful change." }
+  ],
+  "pricing": [
+    { "id": "starter", "name": "Starter", "monthly": 12, "annual": 10 },
+    { "id": "team", "name": "Team", "monthly": 29, "annual": 24 },
+    { "id": "scale", "name": "Scale", "monthly": 79, "annual": 66 }
+  ],
+  "faq": [
+    { "question": "Which data sources are supported?", "answer": "Postgres, BigQuery and CSV uploads at launch." },
+    { "question": "Can I cancel anytime?", "answer": "Yes. Monthly plans stop at the end of the billing period." },
+    { "question": "Is my data used for training?", "answer": "No. Your data is only used to produce your own briefs." }
+  ],
+  "signup": {
+    "label": "Email",
+    "button": "Join the waitlist",
+    "success": "You're on the list. We'll email you when your seat opens.",
+    "failure": "Something went wrong. Please try again."
+  }
+}

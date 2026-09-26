@@ -1,0 +1,33 @@
+{
+  "version": "1",
+  "description": "Isolated qualification projects (L01). All content is synthetic and written for this lab; no product code, private data or third-party assets.",
+  "projects": [
+    {
+      "id": "lp-01",
+      "category": "landing-page",
+      "stages": [
+        { "stage": "build", "task": "lp-01-build" },
+        { "stage": "follow-up", "task": "lp-01-followup", "startsFrom": "build-output" },
+        { "stage": "fresh-session", "task": "lp-01-followup", "startsFrom": "checkpoint", "freshCoordinatorSession": true }
+      ]
+    },
+    {
+      "id": "be-01",
+      "category": "persistent-backend",
+      "stages": [
+        { "stage": "build", "task": "be-01-build" },
+        { "stage": "follow-up", "task": "be-01-followup", "startsFrom": "build-output" },
+        { "stage": "fresh-session", "task": "be-01-followup", "startsFrom": "checkpoint", "freshCoordinatorSession": true }
+      ]
+    },
+    {
+      "id": "ag-01",
+      "category": "agent-pipeline",
+      "stages": [
+        { "stage": "build", "task": "ag-01-build" },
+        { "stage": "follow-up", "task": "ag-01-followup", "startsFrom": "build-output" },
+        { "stage": "fresh-session", "task": "ag-01-followup", "startsFrom": "checkpoint", "freshCoordinatorSession": true }
+      ]
+    }
+  ]
+}

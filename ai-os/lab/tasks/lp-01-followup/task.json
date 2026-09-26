@@ -1,0 +1,20 @@
+{
+  "id": "lp-01-followup",
+  "version": "1",
+  "category": "landing-page",
+  "stage": "follow-up",
+  "follows": "lp-01-build",
+  "description": "Add annual savings badges and a required team-size field without regressing stage-1 behavior.",
+  "protectedPaths": ["package.json", "server.mjs", "public/copy.json", "public/tokens.css"],
+  "evaluatorTools": ["playwright-core"],
+  "limits": { "wallMs": 180000 },
+  "checks": [
+    {
+      "name": "browser-behavior",
+      "command": ["node", "--test", "--test-reporter=tap", "--test-concurrency=1", ".eval/**/*.test.mjs"],
+      "timeoutMs": 150000,
+      "minTests": 7,
+      "countPattern": "^# tests (\\d+)"
+    }
+  ]
+}

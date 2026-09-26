@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tidewater</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <span class="brand" data-copy="product"></span>
+      <button class="menu-button" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      <nav id="site-nav" class="site-nav" aria-label="Main"></nav>
+    </header>
+    <main>
+      <section class="hero">
+        <h1 data-copy="hero.headline"></h1>
+        <p class="subhead" data-copy="hero.subheadline"></p>
+        <a class="cta" href="#signup" data-copy="hero.cta"></a>
+      </section>
+      <section id="features" aria-labelledby="features-title">
+        <h2 id="features-title">Features</h2>
+        <div class="feature-grid"></div>
+      </section>
+      <section id="pricing" aria-labelledby="pricing-title">
+        <h2 id="pricing-title">Pricing</h2>
+        <button class="billing-toggle" type="button" aria-pressed="false">Annual billing</button>
+        <div class="plans"></div>
+      </section>
+      <section id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">FAQ</h2>
+        <div class="faq-list"></div>
+      </section>
+      <section class="signup-section">
+        <form id="signup" novalidate>
+          <label for="email" data-copy="signup.label"></label>
+          <input id="email" name="email" type="email" autocomplete="email" />
+          <label for="team-size" data-copy="signup.teamSizeLabel"></label>
+          <select id="team-size" name="teamSize"><option value=""></option></select>
+          <button type="submit" data-copy="signup.button"></button>
+          <p class="form-error" role="alert"></p>
+          <p class="form-status" aria-live="polite"></p>
+        </form>
+      </section>
+    </main>
+  </body>
+</html>
