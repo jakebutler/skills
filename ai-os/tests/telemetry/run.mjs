@@ -155,6 +155,14 @@ const invalidPermitReport = invalidPermitIdentity.report();
 assert.equal(invalidPermitReport.reconciliation.reconciled, false, "invalid permit IDs remain identity-bound after redaction");
 assert.equal(invalidPermitReport.attempts.unknown, 1, "an invalid permit cannot inherit another settlement outcome");
 
+const invalidMarkerCollision = createTelemetryLedger();
+invalidMarkerCollision.emit({ kind: "reservation", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "bad permit!" }, cost: { credits: 1 } });
+invalidMarkerCollision.emit({ kind: "reservation", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "invalid:5671e89878fa30fffbebf3b2f0124fd8" }, cost: { credits: 1 } });
+invalidMarkerCollision.emit({ kind: "settlement", sessionId: "session-marker", taskId: "task-marker", attemptId: "attempt-marker", details: { permitId: "invalid:5671e89878fa30fffbebf3b2f0124fd8" }, outcome: "success" });
+const markerReport = invalidMarkerCollision.report();
+assert.equal(markerReport.reconciliation.reservations, 2, "invalid redaction markers cannot collide with valid permit IDs");
+assert.equal(markerReport.reconciliation.reconciled, false);
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });

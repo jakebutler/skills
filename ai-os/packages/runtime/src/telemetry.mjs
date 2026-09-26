@@ -154,7 +154,7 @@ function redactDetails(details) {
     if (DETAIL_BOOLEAN_KEYS.has(key) && typeof value === "boolean") output[key] = value;
     else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
-    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string") output[key] = SAFE_DETAIL_ID.test(value) ? value : `invalid:${digest(`${key}:${value}`).slice(0, 32)}`;
+    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string") output[key] = SAFE_DETAIL_ID.test(value) ? value : `_invalid:${digest(`${key}:${value}`).slice(0, 32)}`;
   }
   return output;
 }
@@ -212,9 +212,9 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     settlementId: details.settlementId ?? null,
   };
   const inferenceDedupKind = ["provider-observation", "attempt"].includes(kind) ? "attempt" : kind;
-  const permitSuffix = ["reservation", "settlement"].includes(kind) ? `:${details.permitId ?? "none"}` : "";
+  const lifecycleIdentity = [inferenceId, inferenceDedupKind, details.permitId ?? null];
   const dedupKey = safeId(value.dedupKey)
-    ?? (inferenceId ? `inference:${inferenceId}:${inferenceDedupKind}${permitSuffix}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
+    ?? (inferenceId ? `inference:${digest(JSON.stringify(lifecycleIdentity))}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
   const eventId = safeId(value.eventId) ?? digest(`event-id:${dedupKey}:${normalizedSource.name}:${value.at ?? "unknown"}`);
   const normalized = {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
