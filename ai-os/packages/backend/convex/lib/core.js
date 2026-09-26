@@ -65,20 +65,39 @@ export function scopeKey({ projectId, lab = null, audience = "participant" }) {
 
 const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine"];
 
-// Explicit migration for persisted keys whenever the encoding changes. Keys are
-// recomputed from each record's stored structured scope, never guessed.
-export async function migrateScopeKeys(db, { now }) {
+// Explicit, resumable migration for persisted keys whenever the encoding changes.
+// Each call handles at most `limit` records of one table in creation order and
+// returns a cursor; keys are recomputed from each record's stored scope. A grant
+// that would collide with an existing grant for the same subject is merged into it.
+export async function migrateScopeKeys(db, { table, cursor = 0, limit = 100, now }) {
+  if (!SCOPED_TABLES.includes(table)) throw new StateError("invalid-request", `unknown table ${table}`);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new StateError("invalid-request", "limit must be 1..500");
+  const batch = await db
+    .query(table)
+    .withIndex("by_creation_time", (q) => q.gt("_creationTime", cursor))
+    .take(limit);
   let changed = 0;
-  for (const table of SCOPED_TABLES) {
-    for (const record of await db.query(table).collect()) {
-      const key = scopeKey(record.scope);
-      if (record.scopeKey !== key) {
-        await db.patch(record._id, { scopeKey: key });
-        changed += 1;
+  let merged = 0;
+  for (const record of batch) {
+    const key = scopeKey(record.scope);
+    if (record.scopeKey === key) continue;
+    if (table === "grants") {
+      const existing = await db
+        .query("grants")
+        .withIndex("by_subject_scope", (q) => q.eq("subject", record.subject).eq("scopeKey", key))
+        .unique();
+      if (existing && existing._id !== record._id) {
+        await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...(record.revoked ? [] : record.roles)])], revoked: existing.revoked && record.revoked });
+        await db.patch(record._id, { revoked: true, scopeKey: `${key}#merged:${record._id}` });
+        merged += 1;
+        continue;
       }
     }
+    await db.patch(record._id, { scopeKey: key });
+    changed += 1;
   }
-  return { changed, version: SCOPE_KEY_VERSION, at: now };
+  const done = batch.length < limit;
+  return { table, changed, merged, done, nextCursor: batch.length ? batch.at(-1)._creationTime : cursor, version: SCOPE_KEY_VERSION, at: now };
 }
 
 export async function requireScope(db, principal, scope, role) {
@@ -468,7 +487,9 @@ export async function exportTask(db, principal, taskId) {
 export async function restoreTask(db, principal, bundle, { now }) {
   if (bundle?.format !== "ai-os-task-export" || bundle.schemaVersion !== SCHEMA_VERSION) throw new StateError("incompatible", "unsupported export format");
   await requireScope(db, principal, bundle.task.scope, "coordinator");
-  const { _id: oldTaskId, _creationTime, ...task } = bundle.task;
+  const { _id: oldTaskId, _creationTime, ...exportedTask } = bundle.task;
+  // Keys are recomputed from the stored scopes, so older exports re-key cleanly.
+  const task = { ...exportedTask, scopeKey: scopeKey(exportedTask.scope) };
   // Imported history is never authoritative: the task lands in `restored`, with no
   // owner, assignment or completion, whatever the bundle claims.
   const taskId = await db.insert("tasks", {
@@ -486,7 +507,8 @@ export async function restoreTask(db, principal, bundle, { now }) {
   // Attempts first, so later records can point at their restored ids.
   for (const table of ["attempts", ...EXPORT_TABLES.filter((name) => name !== "attempts")]) {
     for (const record of bundle.records[table] ?? []) {
-      const { _id, _creationTime: created, ...fields } = record;
+      const { _id, _creationTime: created, ...exported } = record;
+      const fields = { ...exported, scopeKey: scopeKey(exported.scope) };
       if (fields.scopeKey !== task.scopeKey) throw new StateError("forbidden", "export contains records from another scope");
       const patched = { ...fields, taskId, restoredFrom: _id };
       if (table === "attempts") Object.assign(patched, { state: "restored", previousState: fields.state, leaseExpiresAt: 0 });

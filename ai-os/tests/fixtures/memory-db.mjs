@@ -28,11 +28,16 @@ export function createMemoryDb() {
     },
     query(table) {
       const conditions = [];
+      const lowerBounds = [];
       const builder = {
         withIndex(_name, build) {
           const q = {
             eq(field, value) {
               conditions.push([field, value]);
+              return q;
+            },
+            gt(field, value) {
+              lowerBounds.push([field, value]);
               return q;
             },
           };
@@ -42,6 +47,7 @@ export function createMemoryDb() {
         async collect() {
           return [...rows(table).values()]
             .filter((row) => conditions.every(([field, value]) => JSON.stringify(row[field]) === JSON.stringify(value)))
+            .filter((row) => lowerBounds.every(([field, value]) => row[field] > value))
             .sort((a, b) => a._creationTime - b._creationTime)
             .map((row) => structuredClone(row));
         },
@@ -49,6 +55,9 @@ export function createMemoryDb() {
           const found = await builder.collect();
           if (found.length > 1) throw new Error(`unique() matched ${found.length} rows in ${table}`);
           return found[0] ?? null;
+        },
+        async take(limit) {
+          return (await builder.collect()).slice(0, limit);
         },
         async first() {
           return (await builder.collect())[0] ?? null;

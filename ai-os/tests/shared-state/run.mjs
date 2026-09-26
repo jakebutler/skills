@@ -61,14 +61,39 @@ assert.notEqual(
 assert.notEqual(scopeKey({ projectId: "p|-|-|-" }), scopeKey({ projectId: "p" }));
 assert.notEqual(scopeKey({ projectId: "p", lab: { campaign: "-", arm: "-", trial: "-" } }), scopeKey({ projectId: "p" }), "a dash lab is not 'no lab'");
 
-// Persisted keys in an old format are migrated from the stored structured scope.
-const legacyGrant = await run((tx) => tx.insert("grants", { table: "grants", subject: "legacy@m", scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", roles: ["coordinator"], revoked: false, at: now }));
-await assert.rejects(() => run((tx) => requireScope(tx, { subject: "legacy@m" }, { projectId: "legacy" }, "coordinator")), code(/forbidden/));
-assert.ok((await run((tx) => migrateScopeKeys(tx, { now }))).changed >= 1);
-assert.ok(legacyGrant);
-await run((tx) => requireScope(tx, { subject: "legacy@m" }, { projectId: "legacy" }, "coordinator"));
-assert.equal((await run((tx) => migrateScopeKeys(tx, { now }))).changed, 0, "migration is idempotent");
-assert.throws(() => scopeKey({ projectId: "p", lab: { campaign: "c" } }), code(/invalid-scope/));
+// Persisted keys in an old format are migrated in bounded, resumable batches from
+// the stored structured scope; a colliding grant is merged, not duplicated.
+const legacySubject = { subject: "legacy@m" };
+for (let index = 0; index < 5; index += 1) {
+  await run((tx) => tx.insert("events", { table: "events", taskId: "legacy-task", scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", kind: "old", data: {}, at: now }));
+}
+await run((tx) => tx.insert("grants", { table: "grants", subject: legacySubject.subject, scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", roles: ["worker"], revoked: false, at: now }));
+await assert.rejects(() => run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker")), code(/forbidden/));
+// Mixed-version rollout: a v2 grant is issued before the old one is migrated.
+await run((tx) => grantScope(tx, { subject: legacySubject.subject, scope: { projectId: "legacy" }, roles: ["coordinator"], now }));
+async function migrateAll(table, limit) {
+  let cursor = 0;
+  let batches = 0;
+  const totals = { changed: 0, merged: 0 };
+  for (;;) {
+    const result = await run((tx) => migrateScopeKeys(tx, { table, cursor, limit, now }));
+    totals.changed += result.changed;
+    totals.merged += result.merged;
+    batches += 1;
+    cursor = result.nextCursor;
+    if (result.done) return { ...totals, batches };
+  }
+}
+const eventsMigration = await migrateAll("events", 2);
+assert.ok(eventsMigration.batches >= 3, "large tables migrate in several bounded batches");
+assert.ok(eventsMigration.changed >= 5);
+const grantsMigration = await migrateAll("grants", 2);
+assert.equal(grantsMigration.merged, 1, "the legacy grant merges into the v2 grant");
+const merged = await run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "worker"));
+assert.deepEqual([...merged.grant.roles].sort(), ["coordinator", "worker"]);
+assert.equal((await migrateAll("grants", 50)).changed, 0, "migration is idempotent");
+await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "secrets", now })), code(/invalid-request/));
+await assert.rejects(() => run((tx) => migrateScopeKeys(tx, { table: "grants", limit: 10_000, now })), code(/invalid-request/));
 
 // Scope comes from grants, not from what the caller claims.
 await assert.rejects(() => run((tx) => createTask(tx, workerA, { scope: scopeA, title: "x", idempotencyKey: "k0", now })), code(/forbidden/));
@@ -210,7 +235,7 @@ const bundle = await run((tx) => exportTask(tx, coordinator, taskId));
 assert.equal(bundle.records.attempts.length, 2);
 await assert.rejects(() => run((tx) => restoreTask(tx, outsider, bundle, { now })), code(/forbidden/));
 const crossScope = structuredClone(bundle);
-crossScope.records.events[0].scopeKey = scopeKey(lab("t2"));
+crossScope.records.events[0].scope = lab("t2");
 await assert.rejects(() => run((tx) => restoreTask(tx, coordinator, crossScope, { now })), code(/forbidden/));
 const forged = structuredClone(bundle);
 forged.task.state = "done";
@@ -230,6 +255,12 @@ assert.ok(restoredBundle.records.quarantine.every((item) => restoredAttemptIds.h
 assert.ok(restoredBundle.records.events.filter((event) => event.data?.attemptId).every((event) => restoredAttemptIds.has(event.data.attemptId)));
 await assert.rejects(() => run((tx) => claimTask(tx, workerB, { taskId: restored.taskId, expectedRevision: restoredTask.revision, sessionId: "sb", leaseMs: 1_000, idempotencyKey: "claim-r", now })), code(/forbidden|invalid-state/));
 await assert.rejects(() => run((tx) => restoreTask(tx, coordinator, { ...bundle, schemaVersion: 99 }, { now })), code(/incompatible/));
+// An export carrying stale (older-format) keys is re-keyed from its stored scopes.
+const legacyBundle = structuredClone(bundle);
+legacyBundle.task.scopeKey = "lab-landing|c1/B/t1|participant";
+for (const records of Object.values(legacyBundle.records)) for (const record of records) record.scopeKey = "stale";
+const rekeyed = await run((tx) => restoreTask(tx, coordinator, legacyBundle, { now }));
+assert.equal((await run((tx) => getTask(tx, coordinator, rekeyed.taskId))).scopeKey, scopeKey(scopeA));
 
 // Environment and protocol are explicit; the runtime client refuses mismatches.
 const info = serverInfo("lab-local");
