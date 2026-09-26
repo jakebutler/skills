@@ -319,16 +319,16 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && compatibleLifecycle(existing, event));
     return candidates.length === 1 ? candidates[0] : null;
   };
-  const semanticDuplicate = (event, inputHasExplicitDedupKey) => {
-    if (inputHasExplicitDedupKey || !["reservation", "settlement", "attempt", "provider-observation"].includes(event.kind)) return null;
+  const semanticDuplicate = (event, { inputHasExplicitDedupKey, inputIsSnapshot }) => {
+    if ((inputHasExplicitDedupKey && !inputIsSnapshot) || !["reservation", "settlement", "attempt", "provider-observation"].includes(event.kind)) return null;
     const candidates = [...events.values()].filter((existing) => existing.kind === event.kind
       && existing.sessionId === event.sessionId
       && existing.taskId === event.taskId
       && existing.attemptId === event.attemptId
       && existing.request.inferenceId === event.request.inferenceId
-      && existing.request.provider === event.request.provider
-      && existing.request.model === event.request.model
-      && existing.request.family === event.request.family
+      && (![existing.request.provider, event.request.provider].every(Boolean) || existing.request.provider === event.request.provider)
+      && (![existing.request.model, event.request.model].every(Boolean) || existing.request.model === event.request.model)
+      && (![existing.request.family, event.request.family].every(Boolean) || existing.request.family === event.request.family)
       && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
       && (existing.details.settlementId === event.details.settlementId
         || existing.details.settlementId === null
@@ -354,7 +354,11 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       permitId: event.details.permitId ?? null,
     })))}`;
     const existing = events.get(event.dedupKey);
-    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event, Boolean(input && typeof input === "object" && input.dedupKey));
+    const inputIsObject = input && typeof input === "object";
+    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event, {
+      inputHasExplicitDedupKey: Boolean(inputIsObject && input.dedupKey),
+      inputIsSnapshot: Boolean(inputIsObject && input.schemaVersion === TELEMETRY_SCHEMA_VERSION && input.eventId && input.dedupKey),
+    });
     let storedKey = event.dedupKey;
     if (!duplicate) {
       const observation = observationMatch(event);

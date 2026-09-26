@@ -233,6 +233,16 @@ validMarkerSnapshot.emit({ kind: "reservation", schemaVersion: 1, eventId: "vali
 validMarkerSnapshot.emit({ kind: "reservation", sessionId: "session-valid-marker", taskId: "task-valid-marker", attemptId: "attempt-valid-marker", details: { permitId: "bad permit!" } });
 assert.equal(validMarkerSnapshot.report().reconciliation.reservations, 2, "valid permit IDs are not reclassified as legacy markers");
 
+const oldDedupSnapshot = createTelemetryLedger();
+oldDedupSnapshot.emit({ kind: "reservation", inferenceId: "inference-old-key", attemptId: "attempt-old-key", details: { permitId: "permit-old-key" }, cost: { credits: 1 } });
+oldDedupSnapshot.emit({ kind: "reservation", schemaVersion: 1, eventId: "old-key-event", dedupKey: "inference:inference-old-key:reservation:permit-old-key", inferenceId: "inference-old-key", attemptId: "attempt-old-key", details: { permitId: "permit-old-key" }, cost: { credits: 1 } });
+assert.equal(oldDedupSnapshot.report().reconciliation.reservations, 1, "older lifecycle dedup keys migrate without double-counting");
+
+const incompleteProviderMetadata = createTelemetryLedger();
+incompleteProviderMetadata.emit({ kind: "reservation", attemptId: "attempt-metadata", details: { permitId: "permit-metadata" }, request: { provider: "openai", model: "model" }, cost: { credits: 1 } });
+incompleteProviderMetadata.emit({ kind: "reservation", attemptId: "attempt-metadata", details: { permitId: "permit-metadata" }, cost: { credits: 1 } });
+assert.equal(incompleteProviderMetadata.report().reconciliation.reservations, 1, "missing provider metadata does not split a lifecycle duplicate");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];
