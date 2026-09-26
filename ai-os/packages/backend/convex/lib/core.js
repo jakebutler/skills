@@ -11,7 +11,7 @@
 // - Scope is derived from the authenticated principal's grants, never from a
 //   caller-supplied project id alone.
 
-export const API_VERSION = 2;
+export const API_VERSION = 1;
 export const SCHEMA_VERSION = 1;
 export const SUPPORTED_CLIENT_PROTOCOLS = Object.freeze({ min: 1, max: 1 });
 

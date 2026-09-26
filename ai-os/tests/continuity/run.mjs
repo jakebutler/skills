@@ -32,7 +32,7 @@ try {
 
     const calls = [];
     let mode = "down";
-    const asWorker = () => ({ subject: "worker@machine-1", role: "worker" });
+    const asWorker = (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: client[operation] });
     const client = {
       principalFor: asWorker,
       finalizeAttempt: async (args) => {
@@ -76,11 +76,11 @@ try {
     cache.enqueue("captureLesson", { identity: "lesson-z", idempotencyKey: "l3" });
     await assert.rejects(cache.replay({ principalFor: asWorker, finalizeAttempt: client.finalizeAttempt }), /cannot captureLesson; nothing was replayed/);
     // A client that would send the write as someone else (or will not say) replays nothing.
-    await assert.rejects(cache.replay({ ...client, principalFor: () => ({ subject: "coord@machine-1", role: "coordinator" }) }), /would send captureLesson as coordinator:coord@machine-1, not worker:worker@machine-1/);
+    await assert.rejects(cache.replay({ ...client, principalFor: (operation) => ({ subject: "coord@machine-1", role: "coordinator", invoke: client[operation] }) }), /would send captureLesson as coordinator:coord@machine-1, not worker:worker@machine-1/);
     await assert.rejects(cache.replay({ ...client, principalFor: undefined }), /undeclared principal/);
     assert.equal(cache.outbox().at(-1).state, "pending");
     // A queued lesson that lost to newer shared evidence is a conflict, not accepted.
-    const staleClient = { principalFor: asWorker, captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
+    const staleClient = { principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: staleClient[operation] }), captureLesson: async () => ({ lessonId: "x", version: 3, status: "verified", outcome: "stale-kept-as-history" }) };
     assert.deepEqual((await cache.replay(staleClient)).conflicts, [{ seq: 4, operation: "captureLesson", code: "stale-kept-as-history" }]);
     cache.resolveConflict(4, "drop");
     // Accepted items are never replayed again.
@@ -88,6 +88,28 @@ try {
     await cache.replay(client);
     assert.equal(calls.length, settled);
     cache.close();
+
+    // A sender is bound during preflight and reused for every queued item, even if
+    // the host's token source changes after the first request starts.
+    const bound = openLocalCache(path.join(dir, "bound.db"), { writer: { subject: "coord", role: "coordinator" } });
+    bound.enqueue("captureLesson", { idempotencyKey: "bound-1" });
+    bound.enqueue("captureLesson", { idempotencyKey: "bound-2" });
+    let activeToken = "A";
+    const boundCalls = [];
+    const boundClient = {
+      principalFor: (operation) => {
+        const token = activeToken;
+        return { subject: "coord", role: "coordinator", invoke: async (args) => {
+          boundCalls.push([token, args.idempotencyKey]);
+          activeToken = "B";
+          return { accepted: true };
+        } };
+      },
+      captureLesson: async () => assert.fail("the bound principal invoke must be used"),
+    };
+    assert.deepEqual(await bound.replay(boundClient), { accepted: 2, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(boundCalls, [["A", "bound-1"], ["A", "bound-2"]]);
+    bound.close();
   }
 
   // --- Outbox over the real service core: a lost response replays to exactly one
@@ -109,7 +131,7 @@ try {
     const { taskId, claim } = await claimed("lost-response");
     let loseResponse = true;
     const client = {
-      principalFor: () => ({ subject: "worker@machine-1", role: "worker" }),
+      principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: client[operation] }),
       finalizeAttempt: async (args) => {
         const result = await mutate((tx) => core.finalizeAttempt(tx, worker, { ...args, now }));
         if (loseResponse) {
@@ -181,7 +203,7 @@ try {
     const upgraded = openLocalCache(file, { writer: { subject: "worker@machine-1", role: "worker" } });
     assert.equal(upgraded.legacyPending(), 1);
     assert.equal((await upgraded.read("k", "s", null, { principal: { subject: "worker@machine-1", role: "worker" }, online: false })).missing, true);
-    assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker" }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(await upgraded.replay({ principalFor: () => ({ subject: "worker@machine-1", role: "worker", invoke: async () => assert.fail("legacy rows must not replay") }), finalizeAttempt: async () => assert.fail("legacy rows must not replay") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 0 });
     upgraded.close();
   }
 

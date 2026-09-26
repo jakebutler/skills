@@ -1,6 +1,6 @@
 {
   "service": "ai-os-shared-state",
-  "apiVersion": 2,
+  "apiVersion": 1,
   "schemaVersion": 1,
   "supportedClientProtocols": { "min": 1, "max": 1 }
 }

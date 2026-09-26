@@ -55,11 +55,23 @@ export function openLocalCache(file, { writer = null } = {}) {
   // invoke function bound to the exact token used to authenticate that principal.
   async function replay(client) {
     if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
-    for (const operation of new Set(db.prepare("SELECT operation FROM outbox WHERE state = 'pending' AND principal = ?").all(writerKey).map((row) => row.operation))) {
+    const pendingRows = db.prepare("SELECT * FROM outbox WHERE state = 'pending' AND principal = ? ORDER BY seq").all(writerKey);
+    const boundInvokes = new Map();
+    for (const operation of new Set(pendingRows.map((row) => row.operation))) {
       if (typeof client[operation] !== "function") throw new Error(`replay client cannot ${operation}; nothing was replayed`);
-      const sender = typeof client.principalFor === "function" ? await client.principalFor(operation) : null;
+      let sender;
+      try {
+        sender = typeof client.principalFor === "function" ? await client.principalFor(operation) : null;
+      } catch (error) {
+        if (["unavailable", "outcome-unknown"].includes(error.code)) {
+          return { accepted: 0, quarantined: 0, conflicts: [], pending: pendingRows.length };
+        }
+        throw error;
+      }
       const senderKey = sender?.subject && sender?.role ? `${sender.role}:${sender.subject}` : null;
       if (senderKey !== writerKey) throw new Error(`replay client would send ${operation} as ${senderKey ?? "an undeclared principal"}, not ${writerKey}; nothing was replayed`);
+      if (typeof client.principalFor === "function" && typeof sender.invoke !== "function") throw new Error(`replay client did not bind ${operation} to the authenticated principal; nothing was replayed`);
+      boundInvokes.set(operation, typeof client.principalFor === "function" ? sender.invoke : client[operation]);
     }
     const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
     // An unresolved conflict blocks everything queued after it until it is resolved.
@@ -69,10 +81,9 @@ export function openLocalCache(file, { writer = null } = {}) {
       summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = ?").get(writerKey).n;
       return summary;
     }
-    for (const item of db.prepare("SELECT * FROM outbox WHERE state = 'pending' AND principal = ? ORDER BY seq").all(writerKey)) {
+    for (const item of pendingRows) {
       try {
-        const sender = typeof client.principalFor === "function" ? await client.principalFor(item.operation) : null;
-        const invoke = sender?.invoke ?? client[item.operation];
+        const invoke = boundInvokes.get(item.operation);
         const result = await invoke(JSON.parse(item.args));
         // Newer shared evidence won while this lesson was queued: it was kept only as
         // history, so the owner must re-read and resolve before anything later replays.

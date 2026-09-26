@@ -22,7 +22,7 @@ try {
   await assert.rejects(() => connect({ expectedEnvironment: "production" }), code(/wrong-environment/));
   await assert.rejects(() => createConvexStateAdapter({ url: service.url, coordinatorToken: () => "coord-token", workerToken: () => "worker-token", allowLoopbackHttp: true }), code(/invalid-config/));
   const state = await connect();
-  assert.equal(state.serverInfo.apiVersion, 2);
+  assert.equal(state.serverInfo.apiVersion, 1);
   const coordinatorSender = await state.principalFor("createTask");
   const workerSender = await state.principalFor("claimTask");
   assert.deepEqual({ subject: coordinatorSender.subject, role: coordinatorSender.role }, { subject: "coordinator@codex", role: "coordinator" });

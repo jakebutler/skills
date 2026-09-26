@@ -23,7 +23,7 @@ describe("shared state on the Convex runtime mock", () => {
   test("server info reports the contract", async () => {
     const { t } = await setup();
     const info = await t.query("state:serverInfo", {});
-    expect(info).toMatchObject({ apiVersion: 2, schemaVersion: 1, supportedClientProtocols: { min: 1, max: 1 } });
+    expect(info).toMatchObject({ apiVersion: 1, schemaVersion: 1, supportedClientProtocols: { min: 1, max: 1 } });
   });
 
   test("unauthenticated and out-of-scope callers are refused", async () => {
