@@ -156,6 +156,7 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
   function finish(attemptId, { outcome, usage = null }) {
     const attempt = attempts.get(attemptId);
     if (!attempt) throw new Error(`unknown attempt ${attemptId}`);
+    if (!["success", "failure", "uncertain"].includes(outcome)) throw new Error(`unknown outcome ${outcome}`);
     if (["running", "draining"].includes(attempt.status)) {
       dispatcher.settle(attempt.permitId, { outcome, usage });
     } else if (["cancel-requested", "interrupted", "timed-out"].includes(attempt.status)) {
@@ -170,17 +171,19 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
 
   // Bounded drain: stop admitted attempts past their deadline or lease and record
   // their endings as uncertain, so the session can reach paused.
-  async function reap() {
+  // The timeout is recorded first; cancellation delivery is best effort and never
+  // blocks drain settlement.
+  function reap() {
     const reaped = [];
     const time = now();
     for (const attempt of attempts.values()) {
       if (!["running", "draining"].includes(attempt.status)) continue;
       if (time < attempt.deadline && time < attempt.leaseExpiresAt) continue;
-      try {
-        await attempt.cancel?.();
-      } catch {}
       markUncertain(attempt, "timed-out");
       reaped.push(attempt.attemptId);
+      Promise.resolve()
+        .then(() => attempt.cancel?.())
+        .catch(() => {});
     }
     settleDrain();
     return { reaped, state };

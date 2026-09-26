@@ -133,10 +133,25 @@ assert.ok(DRAIN_FORBIDDEN_STEPS.every((step) => !DRAIN_ALLOWED_STEPS.includes(st
   const { session, dispatcher, clock, cancelCount } = scenario({ survivesParent: true });
   session.close();
   clock.now += 61_000;
-  const reaped = await session.reap();
+  const reaped = session.reap();
   assert.deepEqual(reaped, { reaped: ["A"], state: "paused" });
-  assert.equal(cancelCount(), 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cancelCount(), 1, "best-effort cancellation is still delivered");
   assert.ok(dispatcher.permits().some((item) => item.state === "uncertain"));
+}
+
+// A hanging cancellation cannot keep the drain open; invalid outcomes are rejected.
+{
+  const fixture = dispatchFixture();
+  const session = createSession({ dispatcher: fixture.dispatcher, supervisor: { kind: "detached-fixture", survivesParent: true }, now: () => fixture.clock.now });
+  const p = fixture.dispatcher.permit(fixture.request(glm));
+  session.register({ attemptId: "H", permitId: p.id, routeId: glm.id, deadline: fixture.clock.now + 1_000, leaseExpiresAt: fixture.clock.now + 1_000, cancel: () => new Promise(() => {}) });
+  session.start("H");
+  session.close();
+  fixture.clock.now += 2_000;
+  assert.deepEqual(session.reap(), { reaped: ["H"], state: "paused" });
+  assert.throws(() => session.finish("H", { outcome: "typo" }), /unknown outcome/);
+  assert.equal(fixture.dispatcher.permits().find((item) => item.id === p.id).state, "uncertain", "an invalid outcome does not clear uncertainty");
 }
 
 // Registration is validated: unique ids, real reserved permits, route from the permit.
