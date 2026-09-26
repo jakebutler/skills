@@ -18,6 +18,7 @@ try {
   const filler = Array.from({ length: 80 }, (_, index) => `  total += ${index};`);
   write("src/report.mjs", ["export function pageReport(rows) {", "  let total = 0;", ...filler, "  return { rows: rows.length, total, cursor: 'pagination' };", "}", ""].join("\n"));
   write(".env", "API_KEY=not-a-real-key\n");
+  fs.writeFileSync(path.join(repo, "src/latin1.mjs"), Buffer.concat([Buffer.from("// caf"), Buffer.from([0xe9]), Buffer.from("\nexport const cafe = 1;\n")]));
   write("scripts/import.mjs", ["import { slugify } from \"../src/slug.mjs\";", "export function importRow(row) {", "  return { ...row, slug: slugify(row.title) };", "}", ""].join("\n"));
   git("init", "-q");
   git("config", "user.email", "t@example.invalid");
@@ -40,6 +41,8 @@ try {
   const withSecret = indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: ".env" }], excludes: [/(^|\/)vendor\//] });
   assert.ok(withSecret.errors.some((error) => /^\.env: excluded input/.test(error)));
   assert.ok(!withSecret.chunks.some((chunk) => chunk.path === ".env"));
+  // A clean file with non-UTF-8 bytes still matches its tree.
+  assert.deepEqual(indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/latin1.mjs" }] }).errors, []);
   // Uncommitted worktree bytes are never labelled as the committed tree.
   fs.appendFileSync(path.join(repo, "src/report.mjs"), "// local edit\n");
   const dirty = indexSnapshot({ repoRoot: repo, tree, scope: taskScope });
@@ -55,7 +58,8 @@ try {
   // A partly indexed scope is never ready.
   const partial = assembleContext({ ...base, index: indexSnapshot({ repoRoot: repo, tree, scope: [...taskScope, { path: "src/missing.mjs" }] }) });
   assert.equal(partial.status, "needs-expansion");
-  assert.match(partial.blockers[0], /only partly indexed: src\/missing\.mjs/);
+  assert.match(partial.blockers[0], /only partly indexed: 1 entry missing, excluded or stale/);
+  assert.ok(!JSON.stringify(partial).includes("src/missing.mjs"), "an unauthorized path is not named");
 
   // Critical caller survives; mandatory guidance is always first and full.
   const ready = assembleContext({ ...base, pinned: ["slugify"] });
@@ -138,6 +142,16 @@ try {
   assert.equal(byReference.text, null);
   assert.match(byReference.expand, /needs 10000 tokens; request it explicitly/);
   assert.ok(budgeted.usage.estimatedTokens <= budgeted.usage.budgetTokens);
+  // Relevant source is budgeted before artifacts: a log that would crowd it out goes by reference.
+  const withoutLog = assembleContext(base);
+  const prefixTokens = withoutLog.stablePrefix.items.reduce((sum, item) => sum + estimateTokens(item.text), 0);
+  // Fits on its own, but not together with the relevant source.
+  const crowdingTokens = base.budgetTokens - prefixTokens - 5;
+  assert.ok(withoutLog.usage.estimatedTokens + crowdingTokens > base.budgetTokens);
+  const crowding = { id: "log-crowd", kind: "check-log", sha256: "c".repeat(64), text: "y".repeat(crowdingTokens * 4) };
+  const sourceFirst = assembleContext({ ...base, artifacts: [crowding] });
+  assert.ok(sourceFirst.taskContext.some((item) => item.text.includes("renames never change it")));
+  assert.equal(sourceFirst.temporary[0].text, null, "the log goes by reference");
 
   // The stable prefix digest does not depend on the query or on fragment order.
   assert.equal(assembleContext({ ...base, query: "something else", mandatory: [...mandatory].reverse() }).stablePrefix.digest, ready.stablePrefix.digest);

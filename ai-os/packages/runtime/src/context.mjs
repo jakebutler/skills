@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { DEFAULT_EXCLUDES, resolveScope } from "./reader.mjs";
 
 // Query-aware context assembly (S08). Deterministic lexical/structural retrieval over
@@ -42,7 +44,9 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
   const chunks = [];
   for (const file of resolved) {
     const expected = treeBlob(repoRoot, tree, file.path);
-    if (!expected || expected !== blobId(Buffer.from(file.lines.join("\n")))) {
+    // Hash the file's original bytes: decoded lines lose non-UTF-8 content.
+    const bytes = fs.readFileSync(path.join(fs.realpathSync(repoRoot), file.path));
+    if (!expected || expected !== blobId(bytes)) {
       errors.push(`${file.path}: worktree bytes do not match tree ${tree.slice(0, 12)}`);
       continue;
     }
@@ -174,24 +178,11 @@ export function assembleContext({
     used += estimateTokens(text);
   }
   const blockers = [];
-  if (indexErrors.length) blockers.push(`requested scope was only partly indexed: ${indexErrors.join("; ")}`);
+  // Count only: an unindexed path never passed authorization, so it is not named here.
+  if (indexErrors.length) blockers.push(`requested scope was only partly indexed: ${indexErrors.length} entr${indexErrors.length === 1 ? "y" : "ies"} missing, excluded or stale`);
   if (missingPins.length) blockers.push(`pinned spans unavailable (stale, unauthorized or absent): ${missingPins.join(", ")}`);
   if (expansionRequests.length) blockers.push(`critical callers outside scope need expansion: ${expansionRequests.map((request) => request.path).join(", ")}`);
   if (used > budgetTokens) blockers.push(`mandatory and critical context needs ${used} tokens; budget ${budgetTokens}: decompose the task`);
-
-  // Raw artifacts count against the budget; one that does not fit is delivered by
-  // reference (id + hash) with an explicit expansion, never as silently cut text.
-  const temporary = [];
-  for (const artifact of sharedArtifacts) {
-    const text = artifact.text ?? null;
-    const cost = text === null ? 0 : estimateTokens(text);
-    if (text !== null && used + cost > budgetTokens) {
-      temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text: null, expand: `artifact ${artifact.id} needs ${cost} tokens; request it explicitly` });
-      continue;
-    }
-    temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text });
-    used += cost;
-  }
 
   // Optional chunks: highest score first, largest level that still fits.
   const optional = chunks
@@ -218,6 +209,21 @@ export function assembleContext({
       used += estimateTokens(text);
     }
   }
+  // Ranked source is budgeted first; raw artifacts then count against what is left.
+  // One that does not fit goes by reference (id + hash) with an explicit expansion,
+  // never as silently cut text.
+  const temporary = [];
+  for (const artifact of sharedArtifacts) {
+    const text = artifact.text ?? null;
+    const cost = text === null ? 0 : estimateTokens(text);
+    if (text !== null && used + cost > budgetTokens) {
+      temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text: null, expand: `artifact ${artifact.id} needs ${cost} tokens; request it explicitly` });
+      continue;
+    }
+    temporary.push({ id: artifact.id, kind: artifact.kind, sha256: artifact.sha256, text });
+    used += cost;
+  }
+
   const prefixText = stablePrefix.map((item) => `${item.id}\n${item.text}`).join("\n\n");
   return {
     format: "ai-os-context-v1",
