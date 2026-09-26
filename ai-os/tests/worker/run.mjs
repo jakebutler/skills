@@ -53,6 +53,7 @@ assert.throws(() => {
 }, TypeError, "the executed contract is frozen");
 assert.throws(() => buildWorkerPacket({ goal: "x", permittedPaths: [], focusedChecks: [], limits: {} }), /permittedPaths required/);
 assert.match(packet.packetHash, /^[0-9a-f]{64}$/);
+assert.throws(() => buildWorkerPacket({ goal: "x", permittedPaths: ["src/**"], focusedChecks: [{ command: ["true"], timeoutMs: 1_000, countPattern: /tests (\d+)/ }], limits: { wallMs: 1_000 } }), /countPattern must be a string/);
 
 const executorFor = (scenario, extraEnv = {}) =>
   createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_LOG: log, ...extraEnv } });
@@ -140,6 +141,21 @@ try {
   const missing = await runWorker({ packet, workspace: prepareWorkspace({ sourceRepo: source, baseCommit, root }), model: "glm-5.3", executor: createProcessExecutor({ binary: path.join(root, "no-such-opencode") }), root });
   assert.equal(missing.status, "incomplete");
   assert.match(missing.problems[0], /could not start/);
+
+  // After a run settles, a late abort sends no signal to the old process group.
+  const lateAbort = new AbortController();
+  const settledRun = (await attempt("implement", { signal: lateAbort.signal })).result;
+  assert.equal(settledRun.status, "candidate-ready");
+  const realKill = process.kill;
+  let lateSignals = 0;
+  process.kill = (...args) => {
+    lateSignals += 1;
+    return realKill.apply(process, args);
+  };
+  lateAbort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  process.kill = realKill;
+  assert.equal(lateSignals, 0);
 
   // Checks that rewrite files are rejected.
   const mutating = (await attempt("implement", { checks: [{ command: ["node", "-e", "require('fs').appendFileSync('src/slugify.mjs', '// formatted\\n')"], timeoutMs: 10_000 }] })).result;

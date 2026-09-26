@@ -37,6 +37,8 @@ export function buildWorkerPacket({ goal, contract, exclusions = [], permittedPa
   if (!Array.isArray(focusedChecks) || !focusedChecks.length) errors.push("focused checks required");
   for (const check of focusedChecks ?? []) {
     if (!Array.isArray(check.command) || !Number.isFinite(check.timeoutMs) || check.timeoutMs <= 0) errors.push("checks need argv and a positive timeout");
+    // Patterns are strings so the packet hash binds them exactly.
+    if (check.countPattern !== undefined && typeof check.countPattern !== "string") errors.push("countPattern must be a string");
   }
   if (!Number.isFinite(limits?.wallMs) || limits.wallMs <= 0) errors.push("limits.wallMs required");
   if (errors.length) throw new Error(errors.join("; "));
@@ -201,7 +203,11 @@ export function createProcessExecutor({ binary = "opencode", prefixArgs = [], en
         let stderr = "";
         let killedBy = null;
         let settled = false;
+        let escalation = null;
+        let onAbort = null;
         const killGroup = (signalName) => {
+          // After the run settles the group id may be reused: never signal it again.
+          if (settled) return;
           try {
             if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signalName);
             else child.kill(signalName);
@@ -211,17 +217,21 @@ export function createProcessExecutor({ binary = "opencode", prefixArgs = [], en
           if (killedBy) return;
           killedBy = reason;
           killGroup("SIGTERM");
-          setTimeout(() => killGroup("SIGKILL"), 2_000).unref();
+          escalation = setTimeout(() => killGroup("SIGKILL"), 2_000);
+          escalation.unref();
         };
         const done = (result) => {
           if (settled) return;
-          settled = true;
           clearTimeout(timer);
+          clearTimeout(escalation);
+          if (onAbort) signal?.removeEventListener("abort", onAbort);
           killGroup("SIGKILL"); // reap any descendants still holding the group
+          settled = true;
           resolve(result);
         };
         const timer = setTimeout(() => stop("timeout"), timeoutMs);
-        signal?.addEventListener("abort", () => stop("cancelled"), { once: true });
+        onAbort = () => stop("cancelled");
+        signal?.addEventListener("abort", onAbort, { once: true });
         child.on("error", (error) => done({ exitCode: null, stdout, stderr, killedBy, spawnError: String(error.message ?? error) }));
         child.stdout.on("data", (chunk) => (stdout += chunk));
         child.stderr.on("data", (chunk) => (stderr += chunk));
