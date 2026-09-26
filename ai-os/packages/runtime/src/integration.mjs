@@ -114,6 +114,8 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
         provider: leaseHolder.provider,
         sessionId: leaseHolder.sessionId,
         observedModel: leaseHolder.observedModel,
+        family: leaseHolder.family,
+        families: [...leaseHolder.families],
       },
       permittedPaths: [...permittedPaths],
       base: head,
@@ -167,7 +169,8 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     if (submissions.some((item) => item.patchHash === patchHash)) return reject(entry, "duplicate of accepted work");
     const authorIdentity = normalizedAuthorIdentity(identity);
     if (!authorIdentity) return reject(entry, "author identity is missing or malformed");
-    if (["host", "provider", "sessionId", "observedModel"].some((field) => current.holder[field] !== null && authorIdentity[field] !== current.holder[field])) {
+    if (["host", "provider", "sessionId", "observedModel", "family"].some((field) => current.holder[field] !== null && authorIdentity[field] !== current.holder[field])
+      || current.holder.families.join(",") !== [...authorIdentity.families].sort().join(",")) {
       return reject(entry, "author identity does not match the lease holder");
     }
     let collected;
@@ -208,8 +211,15 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     const dirtyIntegration = git(integration.dir, ["status", "--porcelain", "--untracked-files=all"]).trim();
     const integrationHead = git(integration.dir, ["rev-parse", "HEAD"]).trim();
     const integrationTree = git(integration.dir, ["rev-parse", "HEAD^{tree}"]).trim();
-    if (dirtyCheckWorkspace || checkedHead !== expectedHead || checkedTree !== expectedTree || dirtyIntegration || integrationHead !== expectedHead || integrationTree !== expectedTree) {
+    const integrationChanged = dirtyIntegration || integrationHead !== expectedHead || integrationTree !== expectedTree;
+    if (dirtyCheckWorkspace || checkedHead !== expectedHead || checkedTree !== expectedTree || integrationChanged) {
       results.push({ command: "integration check workspace unchanged", exitCode: 1, timedOut: false, tests: null, passed: false, outputExcerpt: "checks modified or committed the clean candidate workspace" });
+      if (integrationChanged) {
+        try {
+          git(integration.dir, ["reset", "--hard", expectedHead]);
+          git(integration.dir, ["clean", "-fdx"]);
+        } catch {}
+      }
     }
     const candidate = {
       id: `candidate-${candidates.length + 1}`,
@@ -234,7 +244,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       format: "ai-os-integration-manifest-v1",
       baseCommit: integration.baseCommit,
       head,
-      leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths: [...permittedPaths], base, state, reason: reason ?? null })),
+      leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder: structuredClone(holder), permittedPaths: [...permittedPaths], base, state, reason: reason ?? null })),
       submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families: [...families] })),
       quarantine: quarantine.map(({ taskId, leaseId, patchHash, patch, reason }) => ({ taskId, leaseId, patchHash, patch, reason })),
       candidates: candidates.map((candidate) => structuredClone(candidate)),

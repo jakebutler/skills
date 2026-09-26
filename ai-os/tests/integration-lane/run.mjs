@@ -19,7 +19,7 @@ const identity = (model, families = null, lineage = undefined) => {
 };
 const checks = [{ command: ["node", "run-checks.mjs"], timeoutMs: 10_000 }];
 const writeChange = (lane, taskId, holder, files) => {
-  const leased = lane.lease(taskId, { holder: identity(holder), permittedPaths: Object.keys(files) });
+  const leased = lane.lease(taskId, { holder: typeof holder === "string" ? identity(holder) : holder, permittedPaths: Object.keys(files) });
   for (const [file, text] of Object.entries(files)) write(leased.dir, file, text);
   const patch = collectPatch(leased.dir, { baseCommit: leased.baseCommit, permittedPaths: Object.keys(files) });
   assert.equal(patch.ok, true, patch.problem);
@@ -67,8 +67,10 @@ try {
   const derivedProvenance = createProvenance("derived-task");
   bindCoordinator(derivedProvenance, observeIdentity({ host: "codex", sessionId: "codex-derived", observedModel: "gpt-6-sol", provider: "openai", evidenceSource: "host-session-header" }));
   const derivedLane = createIntegrationLane({ sourceRepo: source, baseCommit: base, root: path.join(root, "derived-lane"), provenance: derivedProvenance });
-  const derived = writeChange(derivedLane, "D", "kimi-k3-distill", { "docs/derived.md": "derived\n" });
-  assert.equal(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: identity("kimi-k3-distill", ["moonshot-kimi", "zai-glm"], { derivedFrom: ["zai-glm"] }) }).accepted, true);
+  const derivedIdentity = identity("kimi-k3-distill", ["moonshot-kimi", "zai-glm"], { derivedFrom: ["zai-glm"] });
+  const derived = writeChange(derivedLane, "D", derivedIdentity, { "docs/derived.md": "derived\n" });
+  assert.match(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: identity("kimi-k3-distill", ["moonshot-kimi"], { derivedFrom: [] }) }).reason, /does not match the lease holder/);
+  assert.equal(derivedLane.submit({ taskId: "D", leaseId: derived.leased.leaseId, baseCommit: derived.leased.baseCommit, patch: derived.patch.patch, patchHash: derived.patch.patchHash, identity: derivedIdentity }).accepted, true);
   derivedLane.cleanup();
 
   // Two writers from the same base, each passing on its own.
@@ -149,6 +151,10 @@ try {
   const escapeCandidate = escapeLane.integrate({ checks: [{ command: ["node", "-e", "const fs=require('node:fs'); const path=require('node:path'); const {execFileSync}=require('node:child_process'); const parent=path.dirname(process.cwd()); const current=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(); const target=fs.readdirSync(parent).filter((name)=>name.startsWith('ai-os-worker-')).map((name)=>path.join(parent,name)).find((dir)=>dir!==process.cwd() && fs.existsSync(path.join(dir,'.git')) && execFileSync('git',['-C',dir,'rev-parse','HEAD'],{encoding:'utf8'}).trim()===current); fs.writeFileSync(path.join(target,'src/config.mjs'),'escape\\n'); execFileSync('git',['-C',target,'add','src/config.mjs']); execFileSync('git',['-C',target,'-c','user.email=check@invalid','-c','user.name=check','commit','-qm','sibling mutation']);"], timeoutMs: 10_000 }] });
   assert.equal(escapeCandidate.status, "combined-checks-failed");
   assert.equal(escapeCandidate.checks.at(-1).passed, false);
+  const recovered = writeChange(escapeLane, "Y", "glm-5.3", { "docs/recovery.md": "recovered\n" });
+  assert.equal(escapeLane.submit({ taskId: "Y", leaseId: recovered.leased.leaseId, baseCommit: recovered.leased.baseCommit, patch: recovered.patch.patch, patchHash: recovered.patch.patchHash, identity: identity("glm-5.3") }).accepted, true);
+  const recoveredCandidate = escapeLane.integrate({ checks: [{ command: ["node", "-e", "const fs=require('node:fs'); if (fs.readFileSync('src/config.mjs','utf8') !== 'export const SCALE = 12;\\n') process.exit(1);"], timeoutMs: 10_000 }] });
+  assert.equal(recoveredCandidate.status, "combined-checks-passed", "failed sibling mutations cannot poison later candidates");
   escapeLane.cleanup();
 
   // Late work: a revoked holder cannot apply work or release its successor's lease.
@@ -169,6 +175,9 @@ try {
   write(large.dir, "docs/large.bin", "x".repeat(2 * 1024 * 1024));
   const preservedDir = path.join(root, "preserved");
   const manifest = lane.preserve(preservedDir);
+  const holderView = lane.manifest();
+  holderView.leases.find((item) => item.taskId === "P").holder.sessionId = "spoofed-session";
+  assert.equal(lane.manifest().leases.find((item) => item.taskId === "P").holder.sessionId, "s-glm-5.3", "manifest holder snapshots are immutable");
   assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${pending.leaseId}.patch`), "utf8").includes("in progress"));
   assert.ok(fs.readFileSync(path.join(preservedDir, "patches", `${late.leased.leaseId}.patch`), "utf8").includes("late"), "superseded leases are preserved too");
   assert.ok(fs.statSync(path.join(preservedDir, "patches", `${large.leaseId}.patch`)).size > 2 * 1024 * 1024, "large patches survive preservation");
