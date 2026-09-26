@@ -103,6 +103,22 @@ constrainedBeforeWildcard.emit({ kind: "settlement", sessionId: "session-order",
 constrainedBeforeWildcard.emit({ kind: "settlement", sessionId: "session-order", taskId: "task-order", attemptId: "attempt-order", inferenceId: "inference-one", details: { permitId: "permit-order" }, outcome: "success" });
 assert.equal(constrainedBeforeWildcard.report().reconciliation.reconciled, true, "constrained pairs resolve before wildcard settlements");
 
+const wildcardChain = createTelemetryLedger();
+wildcardChain.emit({ kind: "reservation", sessionId: "session-chain", taskId: "task-chain", attemptId: "attempt-chain", inferenceId: "A", details: { permitId: "permit-chain" } });
+wildcardChain.emit({ kind: "reservation", sessionId: "session-chain", taskId: "task-chain", attemptId: "attempt-chain", details: { permitId: "permit-chain" } });
+wildcardChain.emit({ kind: "settlement", sessionId: "session-chain", taskId: "task-chain", attemptId: "attempt-chain", details: { permitId: "permit-chain" }, outcome: "failure" });
+wildcardChain.emit({ kind: "settlement", sessionId: "session-chain", taskId: "task-chain", attemptId: "attempt-chain", inferenceId: "B", details: { permitId: "permit-chain" }, outcome: "success" });
+assert.equal(wildcardChain.report().reconciliation.reconciled, true, "augmenting-path matching resolves a unique wildcard chain");
+
+const optionalSettlementOutcomes = createTelemetryLedger();
+optionalSettlementOutcomes.emit({ kind: "attempt", sessionId: "session-outcomes", taskId: "task-outcomes", attemptId: "attempt-outcomes", inferenceId: "A", details: { permitId: "permit-outcomes" } });
+optionalSettlementOutcomes.emit({ kind: "attempt", sessionId: "session-outcomes", taskId: "task-outcomes", attemptId: "attempt-outcomes", inferenceId: "B", details: { permitId: "permit-outcomes" } });
+optionalSettlementOutcomes.emit({ kind: "settlement", sessionId: "session-outcomes", taskId: "task-outcomes", attemptId: "attempt-outcomes", details: { permitId: "permit-outcomes" }, outcome: "failure" });
+optionalSettlementOutcomes.emit({ kind: "settlement", sessionId: "session-outcomes", taskId: "task-outcomes", attemptId: "attempt-outcomes", inferenceId: "A", details: { permitId: "permit-outcomes" }, outcome: "success" });
+assert.equal(optionalSettlementOutcomes.report().attempts.succeeded, 1, "exact settlement outcome wins for its inference");
+assert.equal(optionalSettlementOutcomes.report().attempts.failed, 1, "remaining attempt receives the wildcard settlement outcome");
+assert.equal(optionalSettlementOutcomes.report().attempts.unknown, 0);
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });

@@ -364,6 +364,44 @@ function reconciliationKey(event) {
   return lifecycleKey(event, kind, id);
 }
 
+function compatibleLifecycle(reservation, settlement) {
+  const reservationInference = reservation.request.inferenceId;
+  const settlementInference = settlement.request.inferenceId;
+  return !reservationInference || !settlementInference || reservationInference === settlementInference;
+}
+
+// Return the unique perfect matching for a bucket, if one exists. A greedy
+// pass is not sufficient here: wildcard inference IDs can require an
+// augmenting-path reassignment before the bucket becomes uniquely matchable.
+function uniqueBucketPairs(reservations, settlements) {
+  if (reservations.length !== settlements.length) return null;
+  const findMatching = (blockedReservation = -1, blockedSettlement = -1) => {
+    const matchedSettlement = Array(settlements.length).fill(-1);
+    const visit = (reservationIndex, seen) => {
+      for (let settlementIndex = 0; settlementIndex < settlements.length; settlementIndex += 1) {
+        if (reservationIndex === blockedReservation && settlementIndex === blockedSettlement) continue;
+        if (seen[settlementIndex] || !compatibleLifecycle(reservations[reservationIndex], settlements[settlementIndex])) continue;
+        seen[settlementIndex] = true;
+        if (matchedSettlement[settlementIndex] === -1 || visit(matchedSettlement[settlementIndex], seen)) {
+          matchedSettlement[settlementIndex] = reservationIndex;
+          return true;
+        }
+      }
+      return false;
+    };
+    for (let reservationIndex = 0; reservationIndex < reservations.length; reservationIndex += 1) {
+      if (!visit(reservationIndex, Array(settlements.length).fill(false))) return null;
+    }
+    return matchedSettlement.map((reservationIndex, settlementIndex) => ({ reservationIndex, settlementIndex }));
+  };
+
+  const pairs = findMatching();
+  if (!pairs) return null;
+  // A complete but ambiguous wildcard graph is not evidence of reconciliation.
+  for (const pair of pairs) if (findMatching(pair.reservationIndex, pair.settlementIndex)) return null;
+  return pairs;
+}
+
 function reconciliation(events) {
   const reservations = events.filter((event) => event.kind === "reservation");
   const settlements = events.filter((event) => event.kind === "settlement");
@@ -392,38 +430,9 @@ function reconciliation(events) {
   for (const key of bucketKeys) {
     const bucketReservations = reservationBuckets.get(key) ?? [];
     const bucketSettlements = settlementBuckets.get(key) ?? [];
-    const pair = (reservation, settlement) => {
-      matchedReservations.add(reservation.eventId);
-      matchedSettlements.add(settlement.eventId);
-    };
-
-    for (const reservation of bucketReservations) {
-      const inferenceId = reservation.request.inferenceId;
-      if (!inferenceId) continue;
-      const sameReservationId = bucketReservations.filter((candidate) => candidate.request.inferenceId === inferenceId);
-      const sameSettlementId = bucketSettlements.filter((candidate) => candidate.request.inferenceId === inferenceId);
-      if (sameReservationId.length === 1 && sameSettlementId.length === 1) pair(reservation, sameSettlementId[0]);
-    }
-
-    // Continue only while both sides have a forced one-to-one compatible
-    // pair. Ambiguous wildcard relationships remain unresolved rather than
-    // becoming order-dependent matches.
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const reservation of bucketReservations) {
-        if (matchedReservations.has(reservation.eventId)) continue;
-        const candidates = bucketSettlements.filter((settlement) => !matchedSettlements.has(settlement.eventId)
-          && (!reservation.request.inferenceId || !settlement.request.inferenceId || reservation.request.inferenceId === settlement.request.inferenceId));
-        if (candidates.length !== 1) continue;
-        const [settlement] = candidates;
-        const reverse = bucketReservations.filter((candidate) => !matchedReservations.has(candidate.eventId)
-          && (!candidate.request.inferenceId || !settlement.request.inferenceId || candidate.request.inferenceId === settlement.request.inferenceId));
-        if (reverse.length === 1) {
-          pair(reservation, settlement);
-          changed = true;
-        }
-      }
+    for (const { reservationIndex, settlementIndex } of uniqueBucketPairs(bucketReservations, bucketSettlements) ?? []) {
+      matchedReservations.add(bucketReservations[reservationIndex].eventId);
+      matchedSettlements.add(bucketSettlements[settlementIndex].eventId);
     }
   }
   return {
@@ -463,7 +472,7 @@ export function buildTelemetryReport(input) {
       if (!bucket) continue;
       const inferenceId = event.request.inferenceId;
       const candidates = inferenceId
-        ? [...bucket.missingInference, ...(bucket.byInference.get(inferenceId) ?? [])]
+        ? (bucket.byInference.has(inferenceId) ? [...bucket.byInference.get(inferenceId)] : [...bucket.missingInference])
         : bucket.byInference.size === 1
           ? [...bucket.missingInference, ...[...bucket.byInference.values()][0]]
           : [...bucket.missingInference];
