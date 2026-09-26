@@ -118,14 +118,14 @@ const redactedDetailId = (key, value) => {
   return {
     kind: REDACTED_DETAIL_ID.kind,
     digest: digest(`${key}:${typeof value}:${serialized}`).slice(0, 32),
-    ...(typeof value === "string" ? { legacyDigest: digest(`${key}:${value}`).slice(0, 32) } : {}),
+    legacyDigest: digest(`${key}:${String(value)}`).slice(0, 32),
   };
 };
 const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind
   && (!value.digest || /^[a-f0-9]{32}$/.test(value.digest))
   && (!value.legacyDigest || /^[a-f0-9]{32}$/.test(value.legacyDigest))
   && (value.digest || value.legacyDigest);
-const legacyRedactedDetailId = /^_invalid:([a-f0-9]{32})$/;
+const legacyRedactedDetailId = /^_?invalid:([a-f0-9]{32})$/;
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
@@ -319,17 +319,40 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && compatibleLifecycle(existing, event));
     return candidates.length === 1 ? candidates[0] : null;
   };
+  const semanticDuplicate = (event) => {
+    const candidates = [...events.values()].filter((existing) => existing.kind === event.kind
+      && existing.sessionId === event.sessionId
+      && existing.taskId === event.taskId
+      && existing.attemptId === event.attemptId
+      && existing.request.inferenceId === event.request.inferenceId
+      && sameLifecycleIdentity(existing.details.permitId, event.details.permitId)
+      && (existing.details.settlementId === event.details.settlementId
+        || existing.details.settlementId === null
+        || event.details.settlementId === null));
+    return candidates.length === 1 ? candidates[0] : null;
+  };
   const ingestOne = (input) => {
     const event = normalizeTelemetryEvent(input, { now, source, policyVersion });
-    const existing = events.get(event.dedupKey);
-    const conflictingObservation = existing
-      && existing.kind !== event.kind
-      && ["attempt", "provider-observation"].includes(existing.kind)
+    const baseExisting = events.get(event.dedupKey);
+    const conflictingObservation = baseExisting
+      && baseExisting.kind !== event.kind
+      && ["attempt", "provider-observation"].includes(baseExisting.kind)
       && ["attempt", "provider-observation"].includes(event.kind)
-      && existing.attemptId && event.attemptId
-      && existing.attemptId !== event.attemptId;
-    if (conflictingObservation) event.dedupKey = `collision:${digest(JSON.stringify([event.dedupKey, event.eventId]))}`;
-    if (!existing || conflictingObservation) {
+      && baseExisting.attemptId && event.attemptId
+      && baseExisting.attemptId !== event.attemptId;
+    if (conflictingObservation) event.dedupKey = `collision:${digest(JSON.stringify(stable({
+      base: event.dedupKey,
+      kind: event.kind,
+      sessionId: event.sessionId,
+      taskId: event.taskId,
+      attemptId: event.attemptId,
+      inferenceId: event.request.inferenceId,
+      permitId: event.details.permitId ?? null,
+    })))}`;
+    const existing = events.get(event.dedupKey);
+    const duplicate = conflictingObservation ? existing : existing ?? semanticDuplicate(event);
+    let storedKey = event.dedupKey;
+    if (!duplicate) {
       const observation = observationMatch(event);
       if (!observation) events.set(event.dedupKey, event);
       else {
@@ -338,13 +361,18 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
         const key = event.kind === "attempt" ? event.dedupKey : observation.dedupKey;
         merged.dedupKey = key;
         events.set(key, merged);
+        storedKey = key;
         duplicateReports += 1;
       }
     } else {
-      events.set(event.dedupKey, mergeEvent(existing, event));
+      events.delete(duplicate.dedupKey);
+      const merged = mergeEvent(duplicate, event);
+      merged.dedupKey = duplicate.dedupKey;
+      events.set(duplicate.dedupKey, merged);
+      storedKey = duplicate.dedupKey;
       duplicateReports += 1;
     }
-    return clone(events.get(event.dedupKey));
+    return clone(events.get(storedKey));
   };
   return {
     emit: ingestOne,
@@ -427,8 +455,10 @@ function sameLifecycleIdentity(left, right) {
   if (left === right) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
   if (left.kind === REDACTED_DETAIL_ID.kind && right.kind === REDACTED_DETAIL_ID.kind) {
-    const leftDigests = new Set([left.digest, left.legacyDigest].filter(Boolean));
-    return [right.digest, right.legacyDigest].filter(Boolean).some((value) => leftDigests.has(value));
+    if (left.digest && right.digest) return left.digest === right.digest;
+    const leftLegacy = left.legacyDigest;
+    const rightLegacy = right.legacyDigest;
+    return Boolean(leftLegacy && rightLegacy && leftLegacy === rightLegacy);
   }
   return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
 }
