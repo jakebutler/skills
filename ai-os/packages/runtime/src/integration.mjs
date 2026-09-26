@@ -116,7 +116,9 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
   // patch: `git diff --binary` against the lease base; identity: the author's observed identity.
   function submit({ taskId, leaseId, baseCommit: patchBase, patch, patchHash, identity, attemptId }) {
     const entry = { taskId, leaseId, patchHash, base: patchBase, patch, at: Date.now() };
-    refuseIfClosed("patch submission");
+    // Late work must remain inspectable even after the coordinator closes. Do not
+    // throw before reject() records the returned patch in quarantine.
+    if (isClosed()) return reject(entry, "coordinator closed: late patch is quarantined");
     const current = leases.get(taskId);
     if (!current || current.leaseId !== leaseId || current.state !== "active") return reject(entry, "stale or revoked lease: late work is kept, never applied");
     if (patchBase !== current.base) return reject(entry, "patch base differs from the lease base: produce a new candidate");
@@ -173,7 +175,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       format: "ai-os-integration-manifest-v1",
       baseCommit: integration.baseCommit,
       head,
-      leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths, base, state, reason: reason ?? null })),
+      leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths: [...permittedPaths], base, state, reason: reason ?? null })),
       submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families })),
       quarantine: quarantine.map(({ taskId, leaseId, patchHash, patch, reason }) => ({ taskId, leaseId, patchHash, patch, reason })),
       candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes })),

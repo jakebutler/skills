@@ -70,6 +70,8 @@ try {
   assert.match(lane.submit({ taskId: "A", leaseId: a.leased.leaseId, baseCommit: a.leased.baseCommit, patch: b.patch.patch, patchHash: b.patch.patchHash, identity: identity("glm-5.3") }).reason, /exact patch collected from the leased workspace/);
   const outOfScope = lane.lease("O", { holder: "worker-out", permittedPaths: ["src/**"] });
   write(outOfScope.dir, "docs/out-of-scope.md", "must not apply\n");
+  const leakedManifest = lane.manifest();
+  leakedManifest.leases.find((item) => item.leaseId === outOfScope.leaseId).permittedPaths.push("**");
   const outPatch = collectPatch(outOfScope.dir, { baseCommit: outOfScope.baseCommit, permittedPaths: ["src/**"] });
   assert.equal(outPatch.ok, false);
   assert.match(lane.submit({ taskId: "O", leaseId: outOfScope.leaseId, baseCommit: outOfScope.baseCommit, patch: outPatch.patch, patchHash: crypto.createHash("sha256").update(outPatch.patch).digest("hex"), identity: identity("glm-5.3") }).reason, /outside permitted paths/);
@@ -140,7 +142,10 @@ try {
   closed = true;
   assert.throws(() => lane.integrate({ checks }), /coordinator closed: no integration/);
   assert.throws(() => lane.lease("E", { holder: "worker-e" }), /coordinator closed/);
-  assert.throws(() => lane.submit({ taskId: "P", leaseId: pending.leaseId, baseCommit: pending.baseCommit, patch: a.patch.patch, patchHash: a.patch.patchHash, identity: identity("glm-5.3") }), /coordinator closed: no patch submission/);
+  const closedSubmit = lane.submit({ taskId: "P", leaseId: pending.leaseId, baseCommit: pending.baseCommit, patch: a.patch.patch, patchHash: a.patch.patchHash, identity: identity("glm-5.3") });
+  assert.equal(closedSubmit.accepted, false);
+  assert.match(closedSubmit.reason, /coordinator closed: late patch is quarantined/);
+  assert.ok(lane.manifest().quarantine.some((item) => item.reason === closedSubmit.reason && item.patch === a.patch.patch));
 
   lane.cleanup();
   assert.ok(manifest.cleanup.dirs.every((dir) => !fs.existsSync(dir)));
