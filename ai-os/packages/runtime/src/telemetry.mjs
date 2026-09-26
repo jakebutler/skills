@@ -166,7 +166,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     eventId,
     dedupKey,
-    at: finiteOrNull(value.at) ?? Number(now()),
+    at: finiteOrNull(value.at) ?? finiteOrNull(Number(now())),
     source: normalizedSource,
     policyVersion: safeId(value.policyVersion ?? policyVersion) ?? "unknown",
     scope: normalizeScope(value.scope),
@@ -227,7 +227,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
   };
   return {
     emit: ingestOne,
-    ingest: (items) => (Array.isArray(items) ? items.map(ingestOne) : ingestOne(items)),
+    ingest: (items) => (Array.isArray(items) ? items.map(ingestOne) : items?.events && Array.isArray(items.events) ? items.events.map(ingestOne) : ingestOne(items)),
     events: () => [...events.values()].sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId)).map(clone),
     duplicateReports: () => duplicateReports,
     snapshot: () => ({ format: "ai-os-telemetry-v1", schemaVersion: TELEMETRY_SCHEMA_VERSION, duplicateReports, events: [...events.values()].map(clone) }),
