@@ -42,7 +42,30 @@ try {
   assert.ok(withSecret.errors.some((error) => /^\.env: excluded input/.test(error)));
   assert.ok(!withSecret.chunks.some((chunk) => chunk.path === ".env"));
   // A clean file with non-UTF-8 bytes still matches its tree.
-  assert.deepEqual(indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/latin1.mjs" }] }).errors, []);
+  const latin1Before = indexSnapshot({ repoRoot: repo, tree, scope: [{ path: "src/latin1.mjs" }] });
+  assert.deepEqual(latin1Before.errors, []);
+  // A nested authorized root still resolves paths against the repository tree.
+  const nested = indexSnapshot({ repoRoot: path.join(repo, "src"), tree, scope: [{ path: "slug.mjs" }] });
+  assert.deepEqual(nested.errors, []);
+  assert.ok(nested.chunks.length > 0);
+  // A raw non-UTF-8 byte change gets a new chunk identity after commit even though
+  // both versions decode to the same replacement character.
+  fs.writeFileSync(path.join(repo, "src/latin1.mjs"), Buffer.concat([Buffer.from("// caf"), Buffer.from([0xe8]), Buffer.from("\nexport const cafe = 1;\n") ]));
+  git("add", "src/latin1.mjs");
+  git("commit", "-qm", "change raw byte");
+  const changedLatin1Tree = git("rev-parse", "HEAD^{tree}");
+  const latin1After = indexSnapshot({ repoRoot: repo, tree: changedLatin1Tree, scope: [{ path: "src/latin1.mjs" }] });
+  assert.deepEqual(latin1After.errors, []);
+  assert.notEqual(latin1Before.chunks[0].id, latin1After.chunks[0].id);
+  // Git clean filters are part of the tree check, while chunks still come from
+  // the exact bytes captured from the authorized worktree.
+  write(".gitattributes", "src/crlf.mjs text eol=crlf\n");
+  write("src/crlf.mjs", "export const crlf = true;\n");
+  git("add", ".gitattributes", "src/crlf.mjs");
+  git("commit", "-qm", "add clean-filter fixture");
+  git("checkout", "--", "src/crlf.mjs");
+  const filteredTree = git("rev-parse", "HEAD^{tree}");
+  assert.deepEqual(indexSnapshot({ repoRoot: repo, tree: filteredTree, scope: [{ path: "src/crlf.mjs" }] }).errors, []);
   // Indexing hashes the same bytes that supplied the chunks, even if a file changes
   // between scope resolution and indexing.
   const originalRead = fs.readFileSync;

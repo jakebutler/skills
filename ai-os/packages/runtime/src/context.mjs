@@ -22,15 +22,38 @@ const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 const tokensOf = (text) => [...new Set(String(text).toLowerCase().match(/[a-z0-9_]+/g) ?? [])].filter((word) => word.length >= 3);
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
 
-// Git's blob id for these bytes, to prove the worktree file is the tree's file.
-const blobId = (bytes) => crypto.createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-
-function treeBlob(repoRoot, tree, filePath) {
+// Git's clean blob id for these bytes, to prove the worktree file is the tree's
+// file after the repository's attributes/filters have been applied.
+function cleanBlobId(repoRoot, repoPath, bytes) {
   try {
-    return execFileSync("git", ["rev-parse", `${tree}:${filePath}`], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return execFileSync("git", ["hash-object", `--path=${repoPath}`, "--stdin"], { cwd: repoRoot, input: bytes, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }).trim();
   } catch {
     return null;
   }
+}
+
+function treePrefix(repoRoot) {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-prefix"], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function treeBlob(repoRoot, tree, filePath, prefix) {
+  try {
+    return execFileSync("git", ["rev-parse", `${tree}:${prefix}${filePath}`], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function rawLineRange(bytes, startLine, endLine) {
+  const starts = [0];
+  for (let index = 0; index < bytes.length; index += 1) if (bytes[index] === 0x0a) starts.push(index + 1);
+  const start = starts[startLine - 1] ?? bytes.length;
+  const end = starts[endLine] ?? bytes.length;
+  return bytes.subarray(start, end);
 }
 
 // Chunk each file at top-level declarations. Identity binds path, range, content and
@@ -39,15 +62,18 @@ function treeBlob(repoRoot, tree, filePath) {
 export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
   if (!/^[0-9a-f]{40}$/.test(tree ?? "")) throw new Error("indexSnapshot needs the snapshot's git tree id");
   const { resolved, errors } = resolveScope(repoRoot, scope, { excludes: [...DEFAULT_EXCLUDES, ...excludes] });
+  const prefix = treePrefix(repoRoot);
+  if (prefix === null) throw new Error("indexSnapshot needs a repository root inside a git worktree");
   const chunks = [];
   for (const file of resolved) {
-    const expected = treeBlob(repoRoot, tree, file.path);
+    const expected = treeBlob(repoRoot, tree, file.path, prefix);
     // Hash the file's original bytes: decoded lines lose non-UTF-8 content.
     // resolveScope captured these exact bytes while checking the range and file
     // hash. Reuse them so a concurrent edit cannot make the hash describe bytes
     // different from the chunks we are about to build.
     const bytes = file.bytes;
-    if (!expected || expected !== blobId(bytes)) {
+    const repoPath = `${prefix}${file.path}`;
+    if (!expected || expected !== cleanBlobId(repoRoot, repoPath, bytes)) {
       errors.push(`${file.path}: worktree bytes do not match tree ${tree.slice(0, 12)}`);
       continue;
     }
@@ -62,7 +88,9 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
       const text = file.lines.slice(start.line - 1, endLine).join("\n");
       if (!text.trim()) return;
       const references = [...new Set([...text.matchAll(CALL)].map((match) => match[1]).filter((name) => !KEYWORDS.has(name) && name !== start.symbol))];
-      chunks.push({ id: `${file.path}#L${start.line}-L${endLine}@${sha256(text).slice(0, 12)}`, kind: "source", path: file.path, startLine: start.line, endLine, symbol: start.symbol, text, fileHash: file.fileHash, tree, references });
+      const rawHash = sha256(rawLineRange(bytes, start.line, endLine));
+      const chunkIdentity = sha256(JSON.stringify({ tree, fileHash: file.fileHash, rawHash, path: file.path, startLine: start.line, endLine }));
+      chunks.push({ id: `${file.path}#L${start.line}-L${endLine}@${chunkIdentity.slice(0, 12)}`, kind: "source", path: file.path, startLine: start.line, endLine, symbol: start.symbol, text, fileHash: file.fileHash, tree, references });
     });
   }
   return { tree, digest: sha256(JSON.stringify(chunks.map((chunk) => chunk.id))), chunks, errors };
