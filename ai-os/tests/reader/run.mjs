@@ -42,6 +42,7 @@ const server = await startFakeDoServer({
     ]),
     "reader-none": findingsReply([]),
     "reader-schema-bad": () => ({ json: { model: "glm-5.3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '{"complete":true}' } }] } }),
+    "reader-nested-bad": () => ({ json: { model: "glm-5.3", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ findings: [{ path: "src/auth.ts", startLine: 2, endLine: 2, quote: "if (!user)" }], complete: true, notFound: [123], uncertainty: "" }) } }] } }),
     "reader-second-range": findingsReply([{ claim: "returns session", path: "src/auth.ts", startLine: 3, endLine: 3, quote: "return createSession(user);" }]),
     "reader-incomplete": findingsReply([], false),
     "reader-500": () => ({ status: 500, raw: "{}" }),
@@ -93,6 +94,12 @@ try {
   assert.equal(exactSearch(resolved, /user/, { maxMatches: 2 }).status, "truncated");
   const sticky = exactSearch(resolved, /user/g);
   assert.equal(sticky.matches.length, exactSearch(resolved, /user/).matches.length, "global regex state does not skip lines");
+  assert.deepEqual(
+    exactSearch(resolved, /export/y).matches.map((match) => `${match.path}:${match.line}`),
+    ["src/auth.ts:1", "src/session.ts:1"],
+    "sticky patterns stay anchored to the line start",
+  );
+  assert.equal(exactSearch(resolved, /Session/y).matches.length, 0);
 
   // Semantic read uses the DO path; grounded quotes verify mechanically.
   const semantic = await reader("reader-good").read({ question: "when does login throw?", scope });
@@ -117,6 +124,7 @@ try {
   const schemaBad = await reader("reader-schema-bad").read({ question: "any SQL (schema)?", scope });
   assert.equal(schemaBad.status, "partial", "schema-invalid JSON is not a true negative");
   assert.equal((await reader("reader-schema-bad").read({ question: "any SQL (schema)?", scope })).metrics.cacheHit, false);
+  assert.equal((await reader("reader-nested-bad").read({ question: "nested schema?", scope })).status, "partial", "nested schema errors are not complete results");
   const twoRanges = await reader("reader-second-range").read({
     question: "what does login return?",
     scope: [{ path: "src/auth.ts", startLine: 1, endLine: 1 }, { path: "src/auth.ts", startLine: 3, endLine: 3 }],

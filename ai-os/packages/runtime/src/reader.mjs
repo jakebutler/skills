@@ -27,8 +27,29 @@ const DEFAULT_EXCLUDES = [
 ];
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
-// Callers may pass /g or /y regexes; strip the state so every test starts fresh.
-const stateless = (pattern) => new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+// Callers may pass /g or /y regexes. Drop the lastIndex state so every test starts
+// fresh, but keep sticky semantics by anchoring at the start of the input.
+const stateless = (pattern) =>
+  new RegExp(pattern.flags.includes("y") ? `^(?:${pattern.source})` : pattern.source, pattern.flags.replace(/[gy]/g, ""));
+
+function validFindingsPayload(parsed) {
+  if (!parsed || typeof parsed !== "object") return false;
+  if (typeof parsed.complete !== "boolean" || typeof parsed.uncertainty !== "string") return false;
+  if (!Array.isArray(parsed.notFound) || !parsed.notFound.every((item) => typeof item === "string")) return false;
+  return (
+    Array.isArray(parsed.findings) &&
+    parsed.findings.every(
+      (finding) =>
+        finding &&
+        typeof finding.claim === "string" &&
+        finding.claim.trim() &&
+        typeof finding.path === "string" &&
+        Number.isInteger(finding.startLine) &&
+        Number.isInteger(finding.endLine) &&
+        typeof finding.quote === "string",
+    )
+  );
+}
 
 export const READING_SCHEMA = Object.freeze({
   type: "object",
@@ -261,13 +282,7 @@ export function createReader({ repoRoot, project, trial = null, transport, model
     } catch {
       return finish({ ...base, status: response.status === "truncated" ? "truncated" : "partial", errors: ["model output was not valid findings JSON"], findings: [] });
     }
-    const schemaValid =
-      parsed &&
-      Array.isArray(parsed.findings) &&
-      typeof parsed.complete === "boolean" &&
-      Array.isArray(parsed.notFound) &&
-      typeof parsed.uncertainty === "string";
-    if (!schemaValid) {
+    if (!validFindingsPayload(parsed)) {
       // Never turn a malformed payload into a true negative.
       return finish({ ...base, status: response.status === "truncated" ? "truncated" : "partial", errors: ["model output did not match the findings schema"], findings: [] });
     }
