@@ -181,9 +181,10 @@ export function createSession({ dispatcher, supervisor = { kind: "in-process", s
       if (time < attempt.deadline && time < attempt.leaseExpiresAt) continue;
       markUncertain(attempt, "timed-out");
       reaped.push(attempt.attemptId);
-      Promise.resolve()
-        .then(() => attempt.cancel?.())
-        .catch(() => {});
+      // Request cancellation now (not deferred), but never wait for it.
+      try {
+        Promise.resolve(attempt.cancel?.()).catch(() => {});
+      } catch {}
     }
     settleDrain();
     return { reaped, state };

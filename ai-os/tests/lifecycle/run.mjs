@@ -135,8 +135,7 @@ assert.ok(DRAIN_FORBIDDEN_STEPS.every((step) => !DRAIN_ALLOWED_STEPS.includes(st
   clock.now += 61_000;
   const reaped = session.reap();
   assert.deepEqual(reaped, { reaped: ["A"], state: "paused" });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cancelCount(), 1, "best-effort cancellation is still delivered");
+  assert.equal(cancelCount(), 1, "cancellation is requested before reap returns");
   assert.ok(dispatcher.permits().some((item) => item.state === "uncertain"));
 }
 
