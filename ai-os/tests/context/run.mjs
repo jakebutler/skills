@@ -235,6 +235,7 @@ try {
   assert.deepEqual(contextActivationDecision({ baseline: arm, candidate: { ...arm, promptTokens: 3000 } }), { activate: false, reasons: ["no measured end-to-end gain (prompt-size reduction alone does not count)"] });
   assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.6 } }).activate, true);
   assert.equal(contextActivationDecision({ baseline: { ...arm, costUsd: null }, candidate: { ...arm, costUsd: 0.6 } }).activate, false);
+  assert.equal(contextActivationDecision({ baseline: arm, candidate: { ...arm, successes: undefined } }).activate, false);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, criticalOmissions: 2 } }).reasons.join(), /critical omissions rose/);
   assert.match(contextActivationDecision({ baseline: arm, candidate: { ...arm, costUsd: 0.5, successes: 9 } }).reasons.join(), /task success fell/);
   assert.match(contextActivationDecision({ baseline: { ...arm, cases: 4 }, candidate: { ...arm, cases: 4, costUsd: 0.5 } }).reasons.join(), /frozen cases/);

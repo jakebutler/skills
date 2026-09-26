@@ -331,6 +331,11 @@ export function cacheReport({ host, capabilities = {}, usage = null, prefixDiges
 // activate the feature: success, omissions, cost and latency all have to hold up.
 export function contextActivationDecision({ baseline, candidate, minCases = 10 }) {
   const reasons = [];
+  for (const [label, arm] of [["baseline", baseline], ["candidate", candidate]]) {
+    for (const field of ["cases", "successes", "criticalOmissions"]) {
+      if (!Number.isSafeInteger(arm?.[field]) || arm[field] < 0) reasons.push(`${label} ${field} measurement missing or invalid`);
+    }
+  }
   if (!Number.isFinite(baseline?.costUsd)) reasons.push("baseline cost measurement missing");
   if (!Number.isFinite(candidate?.costUsd)) reasons.push("candidate cost measurement missing");
   if (!Number.isFinite(baseline?.latencyMs)) reasons.push("baseline latency measurement missing");
