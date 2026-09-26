@@ -19,9 +19,55 @@ const KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "function", "
 const RAW_ARTIFACT_KINDS = new Set(["source-snapshot", "check-log", "patch", "retrieval"]);
 const INDEPENDENT_ROLES = new Set(["review", "evaluate"]);
 
+function stripComments(text) {
+  let output = "";
+  let block = false;
+  let quote = null;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const current = text[index];
+    const next = text[index + 1];
+    if (block) {
+      if (current === "*" && next === "/") {
+        block = false;
+        output += "  ";
+        index += 1;
+      } else {
+        output += current === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (quote) {
+      output += current;
+      if (escaped) escaped = false;
+      else if (current === "\\") escaped = true;
+      else if (current === quote) quote = null;
+      continue;
+    }
+    if (current === "\"" || current === "'" || current === "`") {
+      quote = current;
+      output += current;
+    } else if (current === "/" && next === "*") {
+      block = true;
+      output += "  ";
+      index += 1;
+    } else if (current === "/" && next === "/") {
+      output += "  ";
+      index += 1;
+      while (index + 1 < text.length && text[index + 1] !== "\n") {
+        output += " ";
+        index += 1;
+      }
+    } else {
+      output += current;
+    }
+  }
+  return output;
+}
+
 function importAliases(lines) {
   const aliases = new Map();
-  const source = lines.join("\n");
+  const source = stripComments(lines.join("\n"));
   for (const match of source.matchAll(/(?:^|[\r\n])\s*import\s*\{([^}]+)\}\s*from\s*["'][^"']+["']/gm)) {
     for (const item of match[1].split(",")) {
       const [imported, local] = item.trim().split(/\s+as\s+/i).map((value) => value.trim()).filter(Boolean);
