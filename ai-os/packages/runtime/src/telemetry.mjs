@@ -162,7 +162,7 @@ function normalizedReportedSources(value, fallback) {
 
 function normalizedIntegrity(value) {
   if (!value || typeof value !== "object" || !Array.isArray(value.conflicts)) return null;
-  const conflicts = value.conflicts.filter((item) => typeof item === "string" && item.length <= 256);
+  const conflicts = value.conflicts.filter((item) => typeof item === "string" && item.length <= 256 && /^event(?:\.[A-Za-z0-9_$-]+)+$/.test(item));
   return conflicts.length ? { conflicts: [...new Set(conflicts)] } : null;
 }
 
@@ -192,8 +192,9 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     permitId: details.permitId ?? null,
     settlementId: details.settlementId ?? null,
   };
+  const inferenceDedupKind = ["provider-observation", "attempt"].includes(kind) ? "attempt" : kind;
   const dedupKey = safeId(value.dedupKey)
-    ?? (inferenceId ? `inference:${inferenceId}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
+    ?? (inferenceId ? `inference:${inferenceId}:${inferenceDedupKind}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
   const eventId = safeId(value.eventId) ?? digest(`event-id:${dedupKey}:${normalizedSource.name}:${value.at ?? "unknown"}`);
   const normalized = {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
@@ -239,6 +240,8 @@ function mergeEvent(left, right) {
   const conflicts = [];
   const merged = mergeValues(left, right, "event", conflicts);
   merged.kind = canonicalKind(left.kind, right.kind);
+  const hostAttempt = [left, right].find((event) => event.kind === "attempt");
+  if (hostAttempt?.outcome !== null && hostAttempt?.outcome !== undefined) merged.outcome = hostAttempt.outcome;
   merged.duplicateReports = (left.duplicateReports ?? 0) + 1 + (right.duplicateReports ?? 0);
   merged.reportedSources = [...new Map([...left.reportedSources, ...right.reportedSources].map((item) => [`${item.kind}:${item.name}:${item.version}`, item])).values()];
   const allConflicts = [...new Set([...(left.integrity?.conflicts ?? []), ...(right.integrity?.conflicts ?? []), ...conflicts])];

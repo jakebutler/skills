@@ -65,6 +65,21 @@ reversed.emit({ kind: "attempt", inferenceId: "reversed-1", at: 2, outcome: "suc
 assert.equal(reversed.events()[0].kind, "attempt");
 assert.equal(reversed.report().attempts.denominator, 1);
 
+// Lifecycle events sharing an inference id remain separate accounting records;
+// only provider observations merge into their host attempt.
+const lifecycle = createTelemetryLedger();
+lifecycle.emit({ kind: "reservation", inferenceId: "lifecycle-1", attemptId: "attempt-lifecycle", at: 1, details: { permitId: "permit-lifecycle" }, cost: { credits: 1 } });
+lifecycle.emit({ kind: "attempt", inferenceId: "lifecycle-1", attemptId: "attempt-lifecycle", at: 2 });
+lifecycle.emit({ kind: "settlement", inferenceId: "lifecycle-1", attemptId: "attempt-lifecycle", at: 3, details: { settlementId: "settlement-lifecycle" }, cost: { actualCashUsd: 0.25 } });
+assert.deepEqual(lifecycle.events().map((event) => event.kind), ["reservation", "attempt", "settlement"]);
+assert.equal(lifecycle.report().reconciliation.reconciled, true);
+
+const providerOutcome = createTelemetryLedger();
+providerOutcome.emit({ kind: "provider-observation", inferenceId: "outcome-1", outcome: "success" });
+providerOutcome.emit({ kind: "attempt", inferenceId: "outcome-1", outcome: "failure" });
+assert.equal(providerOutcome.events()[0].outcome, "failure");
+assert.equal(providerOutcome.report().attempts.failed, 1);
+
 // A report rebuilt from an already-deduplicated ledger retains source and
 // integrity evidence rather than normalizing it away.
 const conflicting = createTelemetryLedger();
@@ -73,6 +88,8 @@ conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "pro
 const conflictReport = conflicting.report();
 assert.equal(conflictReport.evidence.events[0].reportedSources.length, 2);
 assert.ok(conflictReport.evidence.events[0].integrity.conflicts.includes("event.details.status"));
+const redactedIntegrity = buildTelemetryReport({ events: [{ kind: "attempt", integrity: { conflicts: ["private prompt: do-not-copy", "event.details.status"] } }] });
+assert.doesNotMatch(JSON.stringify(redactedIntegrity), /do-not-copy/);
 
 ledger.ingest([
   { kind: "reservation", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 0, resourceCategory: "downstream-credits", cost: { credits: 1 } },
