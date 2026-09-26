@@ -161,6 +161,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
       return { launched: false, reason: `capacity changed before launch: ${liveBlockers.join("; ")}` };
     }
     job.state = "running";
+    job.executorLost = false;
     job.attempts += 1;
     job.startedAt = now();
     job.queueDelayMs = job.startedAt - job.enqueuedAt;

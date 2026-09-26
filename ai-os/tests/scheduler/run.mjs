@@ -195,6 +195,15 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   executorRecovery.executorLost(executorJob.identity);
   executorRecovery.reconcile(executorJob.identity, { observed: "completed", usage: { credits: 0.25 } });
   assert.equal(executorRecovery.metrics().acceptedCompletions, 1, "an executor-loss completion counts after reconciliation");
+  const retryLoss = createScheduler({ capacity: { ...capacity(), executorSlots: 2, reviewReservedSlots: 0 }, now });
+  const retryA = retryLoss.submit(writer("retry-loss-a"));
+  start(retryLoss);
+  retryLoss.executorLost(retryA.identity);
+  retryLoss.reconcile(retryA.identity, { observed: "not-run" });
+  start(retryLoss);
+  retryLoss.complete(retryA.identity, { outcome: "uncertain" });
+  retryLoss.submit(writer("retry-loss-b"));
+  assert.match(retryLoss.next().waiting[0].reasons.join(), /no executor slot/, "a retried uncertain attempt still holds its surviving slot");
   // A recovered run that completed with a failed result is failed, not succeeded.
   const recovered = createScheduler({ capacity: capacity(), now });
   const r = recovered.submit(writer("recovered"));
