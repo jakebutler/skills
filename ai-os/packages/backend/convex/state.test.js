@@ -92,6 +92,21 @@ describe("shared state on the Convex runtime mock", () => {
     expect(pages).toBeGreaterThanOrEqual(2);
   });
 
+  test("lessons: local capture, scoped retrieval and owner-approved promotion", async () => {
+    const { t, coord, other } = await setup();
+    await t.mutation("state:grantScope", { subject: token("owner"), scope: { projectId: "__ai-os-owner__" }, roles: ["owner"] });
+    const owner = t.withIdentity({ subject: "owner", issuer: "https://issuer.example", tokenIdentifier: token("owner") });
+    const captured = await coord.mutation("state:captureLesson", { scope: scopeA, identity: "lesson-slug-rule", status: "verified", content: { guidance: "retry slugs" }, evidence: { checks: [] }, applicability: { paths: ["src/a.ts"] }, evidenceAt: 1, idempotencyKey: "l1" });
+    expect(captured.outcome).toBe("created");
+    expect((await coord.query("state:lessonsFor", { scope: scopeA })).length).toBe(1);
+    expect(await other.query("state:lessonsFor", { scope: scopeB })).toEqual([]);
+    const [lesson] = await coord.query("state:lessonsFor", { scope: scopeA });
+    const promotionId = await coord.mutation("state:proposePromotion", { lessonId: captured.lessonId, destinations: [scopeB] });
+    await expect(coord.mutation("state:approvePromotion", { promotionId, contentHash: lesson.contentHash, version: lesson.version, destinations: [scopeB] })).rejects.toThrow(/forbidden/);
+    await owner.mutation("state:approvePromotion", { promotionId, contentHash: lesson.contentHash, version: lesson.version, destinations: [scopeB] });
+    expect((await other.query("state:lessonsFor", { scope: scopeB })).length).toBe(1);
+  });
+
   test("artifacts reject credentials", async () => {
     const { coord } = await setup();
     const { taskId } = await coord.mutation("state:createTask", { scope: scopeA, title: "api", idempotencyKey: "k1" });

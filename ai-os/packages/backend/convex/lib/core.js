@@ -38,6 +38,7 @@ export const ATTEMPT_STATES = Object.freeze([
   "reconciled-completed",
   "reconciled-not-run",
 ]);
+export const OWNER_SCOPE_ID = "__ai-os-owner__";
 export const AUDIENCES = Object.freeze(["participant", "evaluator"]);
 export const MAX_INLINE_ARTIFACT_BYTES = 64 * 1024;
 
@@ -63,7 +64,7 @@ export function scopeKey({ projectId, lab = null, audience = "participant" }) {
   return JSON.stringify([`v${SCOPE_KEY_VERSION}`, String(projectId), lab ? [String(lab.campaign), String(lab.arm), String(lab.trial)] : null, audience]);
 }
 
-const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine"];
+const SCOPED_TABLES = ["grants", "tasks", "attempts", "events", "artifacts", "decisions", "reviews", "reservations", "quarantine", "lessons", "promotions"];
 
 // Explicit, resumable migration for persisted keys whenever the encoding changes.
 // Each call handles one page of one table via Convex pagination, bounded by rows
@@ -486,6 +487,102 @@ export async function taskEvents(db, principal, taskId) {
     .query("events")
     .withIndex("by_task", (q) => q.eq("taskId", task._id))
     .collect();
+}
+
+// ---- lessons (S05b) ----
+// Verified project-local lessons are captured automatically and retrieved only in
+// their origin project. Cross-project use needs an owner-approved promotion bound to
+// the exact content version and destinations. Lessons never carry authority.
+
+const LESSON_STATUSES = ["verified", "unverified", "procedural-proposal"];
+const LESSON_FORBIDDEN_KEYS = ["approved", "global", "grantsPermissions", "scopeOverride", "authority"];
+const OWNER_SCOPE = { projectId: OWNER_SCOPE_ID };
+
+function stableJson(value) {
+  return JSON.stringify(value, (key, item) =>
+    item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item,
+  );
+}
+
+async function currentLesson(db, scopeKeyValue, identity) {
+  const versions = await db
+    .query("lessons")
+    .withIndex("by_scope_identity", (q) => q.eq("scopeKey", scopeKeyValue).eq("identity", identity))
+    .collect();
+  return versions.find((version) => version.current) ?? null;
+}
+
+export async function captureLesson(db, principal, { scope, identity, status, content, evidence, applicability, evidenceAt, idempotencyKey, now, ...rest }) {
+  const smuggled = LESSON_FORBIDDEN_KEYS.filter((key) => Object.hasOwn(rest, key) || Object.hasOwn(content ?? {}, key));
+  if (smuggled.length) throw new StateError("forbidden", `lessons cannot carry ${smuggled.join(", ")}`);
+  if (!LESSON_STATUSES.includes(status)) throw new StateError("invalid-request", `unknown lesson status ${status}`);
+  if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(identity ?? "")) throw new StateError("invalid-request", "lesson identity must be a stable slug");
+  if (!Number.isFinite(evidenceAt)) throw new StateError("invalid-request", "lessons need an evidence timestamp");
+  const { key } = await requireScope(db, principal, scope, "coordinator");
+  return idempotent(db, { key: idempotencyKey, operation: "captureLesson", subject: principal.subject, request: { scope, identity, status, content, evidence, applicability, evidenceAt }, now }, async () => {
+    const contentHash = stableHash({ content, applicability });
+    const existing = await currentLesson(db, key, identity);
+    if (existing && existing.contentHash === contentHash && existing.status === status) {
+      return { lessonId: existing._id, version: existing.version, outcome: "duplicate" };
+    }
+    const record = { table: "lessons", scope, scopeKey: key, identity, status, content, evidence, applicability, evidenceAt, contentHash, capturedBy: principal.subject, capturedAt: now };
+    if (existing && evidenceAt < existing.evidenceAt) {
+      // An older write arriving late never replaces newer evidence; keep it as history.
+      const lessonId = await db.insert("lessons", { ...record, version: 0, current: false, supersededBy: existing._id, historyReason: "stale-write" });
+      return { lessonId, version: existing.version, outcome: "stale-kept-as-history" };
+    }
+    const version = (existing?.version ?? 0) + 1;
+    const lessonId = await db.insert("lessons", { ...record, version, current: true });
+    if (existing) await db.patch(existing._id, { current: false, supersededBy: lessonId });
+    return { lessonId, version, outcome: existing ? "superseded-previous" : "created" };
+  });
+}
+
+async function approvedPromotionsFor(db, destinationKey) {
+  const promotions = await db
+    .query("promotions")
+    .withIndex("by_state", (q) => q.eq("state", "approved"))
+    .collect();
+  return promotions.filter((promotion) => promotion.destinationKeys.includes(destinationKey));
+}
+
+// Retrieval: current verified lessons of the caller's own scope plus lessons whose
+// exact current version was approved for this scope. Proposals never leak.
+export async function lessonsFor(db, principal, { scope }) {
+  const { key } = await requireScope(db, principal, scope, null);
+  const local = (await db.query("lessons").withIndex("by_scope", (q) => q.eq("scopeKey", key)).collect()).filter((lesson) => lesson.current && lesson.status === "verified");
+  const promoted = [];
+  for (const promotion of await approvedPromotionsFor(db, key)) {
+    const lesson = await db.get(promotion.lessonId);
+    // Approval covers one exact version: a revised lesson does not inherit it.
+    if (lesson && lesson.current && lesson.status === "verified" && lesson.contentHash === promotion.contentHash && lesson.version === promotion.version) {
+      promoted.push({ ...lesson, promotedFrom: lesson.scopeKey, promotionId: promotion._id });
+    }
+  }
+  return [...local, ...promoted].map(({ table, ...lesson }) => lesson);
+}
+
+export async function proposePromotion(db, principal, { lessonId, destinations, rationale, now }) {
+  const lesson = await loadScoped(db, principal, "lessons", lessonId, "coordinator");
+  if (!lesson.current || lesson.status !== "verified") throw new StateError("invalid-state", "only the current verified version can be proposed");
+  if (!Array.isArray(destinations) || !destinations.length) throw new StateError("invalid-request", "name the exact destination scopes");
+  const destinationKeys = destinations.map((destination) => scopeKey(destination));
+  return db.insert("promotions", { table: "promotions", scope: lesson.scope, scopeKey: lesson.scopeKey, lessonId, version: lesson.version, contentHash: lesson.contentHash, destinations, destinationKeys, rationale: rationale ?? "", state: "pending", proposedBy: principal.subject, at: now });
+}
+
+// Only an owner principal approves, for the exact version and destinations reviewed.
+export async function approvePromotion(db, principal, { promotionId, contentHash, version, destinations, now }) {
+  await requireScope(db, principal, OWNER_SCOPE, "owner");
+  const promotion = await db.get(promotionId);
+  if (!promotion || promotion.table !== "promotions") throw new StateError("not-found", "promotion not found");
+  if (promotion.state !== "pending") throw new StateError("invalid-state", `promotion is ${promotion.state}`);
+  if (contentHash !== promotion.contentHash || version !== promotion.version) throw new StateError("mismatch", "approval must name the reviewed content hash and version");
+  const keys = destinations.map((destination) => scopeKey(destination)).sort();
+  if (keys.join("|") !== [...promotion.destinationKeys].sort().join("|")) throw new StateError("mismatch", "approval must name exactly the proposed destinations");
+  const lesson = await db.get(promotion.lessonId);
+  if (!lesson?.current || lesson.contentHash !== contentHash) throw new StateError("mismatch", "the lesson changed since it was proposed");
+  await db.patch(promotionId, { state: "approved", approvedBy: principal.subject, approvedAt: now });
+  return { approved: true, publishes: false };
 }
 
 // ---- export / restore ----

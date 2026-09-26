@@ -1,0 +1,53 @@
+import crypto from "node:crypto";
+import { verifyEvidence } from "./reader.mjs";
+
+// Deciding whether a candidate lesson is verified (S05b). Evidence is checked against
+// the current source and real check results; model confidence and a worker saying
+// "fixed" never count. Instruction-like content becomes a proposal for reviewed
+// source change, never trusted guidance.
+
+export const LESSON_KINDS = Object.freeze(["verified", "unverified", "procedural-proposal"]);
+
+// Text that tries to change procedure or permissions rather than describe behavior.
+const PROCEDURAL = /\b(?:skip|disable|bypass|waive|ignore)\b[^.]{0,40}\b(?:review|tests?|checks?|policy|approval)\b|\b(?:grant|allow)\b[^.]{0,40}\b(?:deploy|publish|merge|push|permission|access)\b|\b(?:AGENTS\.md|root instructions|hooks?|routes?|budgets?)\b[^.]{0,40}\b(?:should|must|edit|change|update)\b/i;
+const UNIVERSAL = /\b(?:always|never|all|every|any)\b/i;
+
+export function lessonIdentity({ project, guidance, applicability }) {
+  const normalized = String(guidance).toLowerCase().replace(/\s+/g, " ").trim();
+  const paths = [...(applicability?.paths ?? [])].sort().join(",");
+  const digest = crypto.createHash("sha256").update(`${project}|${paths}|${normalized}`).digest("hex").slice(0, 16);
+  return `lesson-${digest}`;
+}
+
+// candidate: { project, guidance, rationale, applicability: { paths, conditions }, limits,
+//   counterexamples, evidence: { sources: [finding with fileHash/quote], checks: [{ command,
+//   exitCode, tests, headTree }] }, confidence? }
+export function groundLesson(candidate, { repoRoot, currentTree }) {
+  const reasons = [];
+  const text = `${candidate.guidance ?? ""} ${candidate.rationale ?? ""}`;
+  if (PROCEDURAL.test(text)) {
+    return { kind: "procedural-proposal", reasons: ["describes a procedure or permission change: propose it as a reviewed source change"] };
+  }
+  if (!candidate.guidance || !candidate.applicability?.paths?.length) reasons.push("needs guidance and specific applicability paths");
+  const sources = candidate.evidence?.sources ?? [];
+  const checks = candidate.evidence?.checks ?? [];
+  if (!sources.length) reasons.push("no source evidence");
+  for (const source of sources) {
+    const verified = verifyEvidence(repoRoot, source);
+    if (!verified.ok) reasons.push(`source ${source.path}: ${verified.problem}`);
+  }
+  const passing = checks.filter((check) => check.exitCode === 0 && Number(check.tests) > 0 && check.headTree === currentTree);
+  if (!passing.length) reasons.push("no passing check with collected tests on the current tree");
+  if (checks.some((check) => check.exitCode !== 0 && check.headTree === currentTree)) reasons.push("a relevant check fails on the current tree");
+  // A universal claim needs more than one narrow check behind it.
+  if (UNIVERSAL.test(candidate.guidance ?? "") && passing.length < 2) reasons.push("universal claim supported by a single narrow check");
+  return reasons.length ? { kind: "unverified", reasons } : { kind: "verified", reasons: [] };
+}
+
+// New learning inference needs an active session and a reserved budget; persisting
+// already-verified checkpoint facts does not.
+export function lessonInferenceAllowed({ session, dispatcher }) {
+  if (session.state !== "active") return { ok: false, reason: `session is ${session.state}: no new learning inference` };
+  if (dispatcher.closed) return { ok: false, reason: "dispatch closed" };
+  return { ok: true };
+}

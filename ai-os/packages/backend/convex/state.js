@@ -49,6 +49,19 @@ export const resolveInspection = mutation({
   args: { taskId: v.string(), decision: v.string(), rationale: v.string() },
   handler: guarded((ctx, args, principal, now) => core.resolveInspection(ctx.db, principal, { ...args, now })),
 });
+export const captureLesson = mutation({
+  args: { scope, identity: v.string(), status: v.string(), content: v.any(), evidence: v.any(), applicability: v.any(), evidenceAt: v.number(), idempotencyKey: v.string() },
+  handler: guarded((ctx, args, principal, now) => core.captureLesson(ctx.db, principal, { ...args, now })),
+});
+export const lessonsFor = query({ args: { scope }, handler: guarded((ctx, args, principal) => core.lessonsFor(ctx.db, principal, args)) });
+export const proposePromotion = mutation({
+  args: { lessonId: v.string(), destinations: v.array(scope), rationale: v.optional(v.string()) },
+  handler: guarded((ctx, args, principal, now) => core.proposePromotion(ctx.db, principal, { ...args, now })),
+});
+export const approvePromotion = mutation({
+  args: { promotionId: v.string(), contentHash: v.string(), version: v.number(), destinations: v.array(scope) },
+  handler: guarded((ctx, args, principal, now) => core.approvePromotion(ctx.db, principal, { ...args, now })),
+});
 export const claimTask = mutation({
   args: { taskId: v.string(), expectedRevision: v.number(), sessionId: v.string(), role: v.optional(v.string()), leaseMs: v.number(), identities: v.optional(v.any()), idempotencyKey: v.string() },
   handler: guarded((ctx, args, principal, now) => core.claimTask(ctx.db, principal, { ...args, now })),
