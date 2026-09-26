@@ -49,6 +49,7 @@ export const DEFAULT_SCENARIOS = {
   "fake-400-unknown-option": () => ({ status: 400, raw: '{"model":"kimi-k3","error":"model does not support unknown parameter stream_options"}' }),
   "fake-400-not-available": () => ({ status: 400, raw: '{"error":"model kimi-k3 not available"}' }),
   "fake-400-model-unknown": () => ({ status: 400, raw: '{"error":"model kimi-k3 unknown"}' }),
+  "fake-400-id-unknown-param": () => ({ status: 400, raw: '{"error":"model kimi-k3 unknown parameter stream_options"}' }),
   "fake-404-upstream": () => ({ status: 404, raw: '{"error":"upstream model not found"}' }),
   "fake-huge": () => ({ raw: JSON.stringify(completion("glm-5.3", "x".repeat(200_000))) }),
   "fake-unsupported-format": () => ({ status: 400, raw: '{"error":"response_format json_schema is not supported for this model"}' }),

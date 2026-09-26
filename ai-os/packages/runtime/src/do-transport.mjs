@@ -67,7 +67,7 @@ const UNSUPPORTED = /\b(?:unsupported|not supported|does not support|doesn't sup
 // or an explicit "model not found"/"unknown model" diagnostic. Option errors that
 // merely mention "unknown parameter" elsewhere do not match.
 const MISSING_MODEL =
-  /\bmodel(?:\s+['"`]?[\w.:/-]+['"`]?)?\s+(?:not found|does not exist|(?:is )?not available|(?:is )?unavailable|(?:is )?unknown)\b|\b(?:unknown|invalid|unsupported) model\b|\bmodel_not_found\b/i;
+  /\bmodel(?:\s+['"`]?[\w.:/-]+['"`]?)?\s+(?:not found|does not exist|(?:is )?not available|(?:is )?unavailable|(?:is )?unknown(?!\s+(?:parameter|field|argument|option)))\b|\b(?:unknown|invalid|unsupported) model\b|\bmodel_not_found\b/i;
 
 function classifyHttp(status, body) {
   if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };
