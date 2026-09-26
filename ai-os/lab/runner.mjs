@@ -33,6 +33,9 @@ function dirHash(directory) {
       else {
         hash.update(path.relative(directory, full));
         hash.update("\0");
+        // Executable bits change how checks run, so they are part of the identity.
+        hash.update((fs.statSync(full).mode & 0o111).toString(8));
+        hash.update("\0");
         hash.update(fs.readFileSync(full));
         hash.update("\0");
       }
@@ -51,11 +54,11 @@ export function loadTask(taskDir) {
   if (!fs.existsSync(path.join(taskDir, "tests"))) errors.push("task needs evaluator-owned tests/");
   if (!Array.isArray(manifest.checks) || !manifest.checks.length) errors.push("task needs declared checks");
   for (const check of manifest.checks ?? []) {
-    if (!Array.isArray(check.command) || !Number.isFinite(check.timeoutMs) || check.timeoutMs <= 0 || !Number.isInteger(check.minTests) || check.minTests < 1 || !check.countPattern) {
+    if (!Array.isArray(check.command) || !Number.isInteger(check.timeoutMs) || check.timeoutMs <= 0 || !Number.isInteger(check.minTests) || check.minTests < 1 || !check.countPattern) {
       errors.push(`check ${check.name}: needs argv command, positive finite timeout, minTests >= 1 and countPattern`);
     }
   }
-  if (!Number.isFinite(manifest.limits?.wallMs) || manifest.limits.wallMs <= 0) errors.push("task needs a positive limits.wallMs");
+  if (!Number.isInteger(manifest.limits?.wallMs) || manifest.limits.wallMs <= 0) errors.push("task needs a positive integer limits.wallMs");
   if (errors.length) throw new Error(errors.join("; "));
   const identity = {
     id: manifest.id,
@@ -126,7 +129,18 @@ function countTests(output, pattern) {
 
 // Rebuild the submission in a clean evaluator from the pristine scaffold, verify
 // its identity, add evaluator-owned tests and run the declared checks.
-export function evaluate(task, submission, { root = os.tmpdir(), keep = false } = {}) {
+export function evaluate(loadedTask, submission, { root = os.tmpdir(), keep = false } = {}) {
+  // Re-read the task at grading time: a task edited since the candidate started
+  // (tests, instruction, manifest, modes) is a different contract.
+  let task;
+  try {
+    task = loadTask(loadedTask.dir);
+  } catch (error) {
+    return { taskIdentity: loadedTask.identity, submission: null, checks: [], status: "rejected", problems: [`task no longer loads: ${error.message}`] };
+  }
+  if (task.identity.taskDigest !== loadedTask.identity.taskDigest) {
+    return { taskIdentity: task.identity, submission: null, checks: [], status: "rejected", problems: ["task changed since it was loaded; reload and rerun"] };
+  }
   const result = { taskIdentity: task.identity, submission: submission ? { headTree: submission.headTree, patchHash: submission.patchHash } : null, checks: [], status: "error", problems: [] };
   const fail = (problem) => ({ ...result, status: "rejected", problems: [problem] });
   if (!submission || typeof submission.patch !== "string") return fail("no submitted artifact");
@@ -158,6 +172,8 @@ export function evaluate(task, submission, { root = os.tmpdir(), keep = false } 
     const rebuiltTree = git(dir, ["rev-parse", "HEAD^{tree}"]).trim();
     if (rebuiltTree !== submission.headTree) return fail("rebuilt source does not match the submitted tree");
     copyTree(path.join(task.dir, "tests"), path.join(dir, EVAL_DIR));
+    // The copied evaluator must be exactly the identity the submission was bound to.
+    if (dirHash(path.join(dir, EVAL_DIR)) !== task.identity.evaluatorHash) return fail("evaluator tests changed during grading");
     let allPassed = true;
     // Task-wide wall clock: each check gets at most the remaining time.
     const deadline = Date.now() + task.manifest.limits.wallMs;

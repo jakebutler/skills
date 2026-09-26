@@ -98,6 +98,18 @@ try {
   // Changing the evaluator tests changes the task contract: old submissions are stale.
   const retested = variant((dir) => fs.appendFileSync(path.join(dir, "tests/slugify.test.mjs"), "// v2\n"));
   assert.notEqual(retested.identity.taskDigest, task.identity.taskDigest);
+  assert.throws(() => variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    manifest.limits.wallMs = 500.5;
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  }), /positive integer limits\.wallMs/);
+  // Evaluator edits after loading, including exec-bit changes, reject old submissions.
+  const drifting = variant(() => {});
+  const driftSubmission = submissionFromOverlay(drifting, path.join(drifting.dir, "solution"), { root });
+  fs.chmodSync(path.join(drifting.dir, "tests/slugify.test.mjs"), 0o755);
+  assert.notEqual(loadTask(drifting.dir).identity.taskDigest, drifting.identity.taskDigest, "file modes are part of the task identity");
+  assert.match(evaluate(drifting, driftSubmission, { root }).problems[0], /task changed since it was loaded/);
+
   // The task-wide wall clock caps the sum of checks.
   const twoSlow = variant((dir) => {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
