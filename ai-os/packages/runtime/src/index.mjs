@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 
 export * from "./access.mjs";
 export * from "./binding.mjs";
+export * from "./do-catalog.mjs";
+export * from "./do-transport.mjs";
 export * from "./families.mjs";
 export * from "./hosts.mjs";
 export * from "./policy.mjs";
