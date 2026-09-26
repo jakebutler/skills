@@ -55,6 +55,15 @@ export function openLocalCache(file, { writer = null } = {}) {
   // invoke function bound to the exact token used to authenticate that principal.
   async function replay(client) {
     if (!writerKey) throw new Error("open the cache with a writer principal to replay writes");
+    const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
+    // An unresolved conflict blocks everything queued after it until it is resolved.
+    // Report it before any identity preflight, including while the host is offline.
+    const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' AND principal = ? ORDER BY seq").all(writerKey);
+    if (open.length) {
+      summary.conflicts = open.map((item) => ({ seq: item.seq, operation: item.operation, code: item.error.split(":")[0] }));
+      summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = ?").get(writerKey).n;
+      return summary;
+    }
     const pendingRows = db.prepare("SELECT * FROM outbox WHERE state = 'pending' AND principal = ? ORDER BY seq").all(writerKey);
     const boundInvokes = new Map();
     for (const operation of new Set(pendingRows.map((row) => row.operation))) {
@@ -72,14 +81,6 @@ export function openLocalCache(file, { writer = null } = {}) {
       if (senderKey !== writerKey) throw new Error(`replay client would send ${operation} as ${senderKey ?? "an undeclared principal"}, not ${writerKey}; nothing was replayed`);
       if (typeof client.principalFor === "function" && typeof sender.invoke !== "function") throw new Error(`replay client did not bind ${operation} to the authenticated principal; nothing was replayed`);
       boundInvokes.set(operation, typeof client.principalFor === "function" ? sender.invoke : client[operation]);
-    }
-    const summary = { accepted: 0, quarantined: 0, conflicts: [], pending: 0 };
-    // An unresolved conflict blocks everything queued after it until it is resolved.
-    const open = db.prepare("SELECT seq, operation, error FROM outbox WHERE state = 'conflict' AND principal = ? ORDER BY seq").all(writerKey);
-    if (open.length) {
-      summary.conflicts = open.map((item) => ({ seq: item.seq, operation: item.operation, code: item.error.split(":")[0] }));
-      summary.pending = db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state = 'pending' AND principal = ?").get(writerKey).n;
-      return summary;
     }
     for (const item of pendingRows) {
       try {

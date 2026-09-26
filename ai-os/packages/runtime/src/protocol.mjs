@@ -3,7 +3,7 @@
 // client protocol range it accepts plus its own API and schema versions.
 
 export const CLIENT_PROTOCOL_VERSION = 1;
-export const SUPPORTED_BACKEND_API = Object.freeze({ min: 1, max: 1 });
+export const SUPPORTED_BACKEND_API = Object.freeze({ min: 2, max: 2 });
 export const CONFIG_SCHEMA_VERSION = 1;
 
 export function checkCompatibility(

@@ -59,6 +59,8 @@ try {
     const before = calls.length;
     assert.equal((await cache.replay(client)).conflicts.length, 1);
     assert.equal(calls.length, before, "nothing is sent while a conflict is open");
+    const offlineWithConflict = { principalFor: async () => { throw failure("unavailable"); }, captureLesson: async () => assert.fail("offline identity must not send") };
+    assert.deepEqual(await cache.replay(offlineWithConflict), { accepted: 0, quarantined: 0, conflicts: [{ seq: 2, operation: "captureLesson", code: "stale-revision" }], pending: 1 });
     assert.throws(() => cache.resolveConflict(1, "drop"), /not in conflict/);
     assert.throws(() => cache.resolveConflict(2, "ignore"), /drop or retry/);
     cache.resolveConflict(2, "drop");
@@ -110,6 +112,11 @@ try {
     assert.deepEqual(await bound.replay(boundClient), { accepted: 2, quarantined: 0, conflicts: [], pending: 0 });
     assert.deepEqual(boundCalls, [["A", "bound-1"], ["A", "bound-2"]]);
     bound.close();
+
+    const offline = openLocalCache(path.join(dir, "offline-identity.db"), { writer: { subject: "coord", role: "coordinator" } });
+    offline.enqueue("captureLesson", { idempotencyKey: "offline-1" });
+    assert.deepEqual(await offline.replay({ principalFor: async () => { throw failure("outcome-unknown"); }, captureLesson: async () => assert.fail("offline identity must not send") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 1 });
+    offline.close();
   }
 
   // --- Outbox over the real service core: a lost response replays to exactly one
