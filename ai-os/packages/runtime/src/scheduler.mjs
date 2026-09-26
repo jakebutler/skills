@@ -57,7 +57,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   const running = () => [...jobs.values()].filter((job) => job.state === "running");
   // Reserved (dequeued, awaiting its dispatcher permit) and uncertain jobs keep
   // holding their slot and credits.
-  const holding = () => [...jobs.values()].filter((job) => ["reserved", "running", "uncertain"].includes(job.state));
+  const holding = () => [...jobs.values()].filter((job) => ["reserved", "running"].includes(job.state) || (job.state === "uncertain" && !job.executorLost));
   // Rate windows count launches plus reservations that may launch now.
   const recent = (modelId, excludeIdentity = null) => [
     ...starts.filter((start) => start.modelId === modelId && start.at > now() - WINDOW_MS),
@@ -246,6 +246,7 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
     const job = get(identity, "running");
     const record = { identity, outcome: "uncertain", role: job.role, queueDelayMs: job.queueDelayMs, tokens: null, at: now() };
     job.state = "uncertain";
+    job.executorLost = true;
     job.pendingRecord = record;
     finished.push(record);
     limits = { ...limits, executorSlots: Math.max(0, limits.executorSlots - 1) };

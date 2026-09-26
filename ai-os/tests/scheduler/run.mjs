@@ -186,6 +186,7 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   assert.deepEqual(lost.reconcile(a.identity, { observed: "completed", usage: { credits: 0.4 } }), { state: "succeeded" });
   assert.throws(() => lost.reconcile(a.identity, { observed: "completed" }), /is succeeded, not uncertain/);
   assert.deepEqual(lost.reconcile(b.identity, { observed: "not-run" }), { state: "queued" });
+  assert.ok(start(lost).job, "the surviving executor can accept work after the lost executor is reconciled");
   assert.equal(lost.metrics().acceptedCompletions, 1, "a reconciled completion counts as accepted");
   assert.equal(lost.metrics().retryWasteAttempts, 0, "a not-run attempt is not retry waste");
   const executorRecovery = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now });
