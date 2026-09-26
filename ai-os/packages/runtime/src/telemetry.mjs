@@ -340,26 +340,56 @@ function countKnown(events, predicate) {
   return events.filter(predicate).length;
 }
 
-function lifecycleKey(event, id) {
-  return JSON.stringify([event.sessionId ?? null, event.taskId ?? null, id]);
+function lifecycleKey(event, kind, id) {
+  return JSON.stringify([event.sessionId ?? null, event.taskId ?? null, kind, id]);
 }
 
 function lifecycleKeys(event) {
-  return [...new Set([event.attemptId, event.details?.permitId, event.request?.inferenceId].filter((id) => id !== null && id !== undefined).map((id) => lifecycleKey(event, id)))];
+  return [
+    ["attempt", event.attemptId],
+    ["permit", event.details?.permitId],
+    ["inference", event.request?.inferenceId],
+  ].filter(([, id]) => id !== null && id !== undefined).map(([kind, id]) => lifecycleKey(event, kind, id));
+}
+
+function lifecycleAnchor(event) {
+  if (event.attemptId !== null && event.attemptId !== undefined) return ["attempt", event.attemptId];
+  if (event.details?.permitId !== null && event.details?.permitId !== undefined) return ["permit", event.details.permitId];
+  if (event.details?.settlementId !== null && event.details?.settlementId !== undefined) return ["settlement", event.details.settlementId];
+  return ["event", event.eventId];
+}
+
+function reconciliationKey(event) {
+  const [kind, id] = lifecycleAnchor(event);
+  return lifecycleKey(event, kind, id);
 }
 
 function reconciliation(events) {
   const reservations = events.filter((event) => event.kind === "reservation");
   const settlements = events.filter((event) => event.kind === "settlement");
-  const idOf = (event) => lifecycleKey(event, event.attemptId ?? event.details.permitId ?? event.details.settlementId ?? event.eventId);
-  const reserved = new Set(reservations.map(idOf));
-  const settled = new Set(settlements.map(idOf));
+  const settlementBuckets = new Map();
+  for (const settlement of settlements) {
+    const key = reconciliationKey(settlement);
+    const bucket = settlementBuckets.get(key) ?? [];
+    bucket.push(settlement);
+    settlementBuckets.set(key, bucket);
+  }
+  const matchedSettlements = new Set();
+  const matchedReservations = new Set();
+  for (const reservation of reservations) {
+    const candidates = (settlementBuckets.get(reconciliationKey(reservation)) ?? []).filter((settlement) => !matchedSettlements.has(settlement.eventId)
+      && (!reservation.request.inferenceId || !settlement.request.inferenceId || reservation.request.inferenceId === settlement.request.inferenceId));
+    if (candidates.length === 1) {
+      matchedReservations.add(reservation.eventId);
+      matchedSettlements.add(candidates[0].eventId);
+    }
+  }
   return {
     reservations: reservations.length,
     settlements: settlements.length,
-    unresolvedReservations: [...reserved].filter((id) => !settled.has(id)),
-    settlementsWithoutReservation: [...settled].filter((id) => !reserved.has(id)),
-    reconciled: reservations.length === settlements.length && [...reserved].every((id) => settled.has(id)),
+    unresolvedReservations: reservations.filter((event) => !matchedReservations.has(event.eventId)).map(reconciliationKey),
+    settlementsWithoutReservation: settlements.filter((event) => !matchedSettlements.has(event.eventId)).map(reconciliationKey),
+    reconciled: reservations.length === settlements.length && matchedReservations.size === reservations.length,
   };
 }
 
@@ -376,16 +406,26 @@ export function buildTelemetryReport(input) {
   const settlementIndex = new Map();
   for (const settlement of settlements) {
     for (const key of lifecycleKeys(settlement)) {
-      const previous = settlementIndex.get(key);
-      if (!previous) settlementIndex.set(key, { eventId: settlement.eventId, outcome: settlement.outcome });
-      else if (previous.eventId !== settlement.eventId) settlementIndex.set(key, { ambiguous: true });
+      const bucket = settlementIndex.get(key) ?? { missingInference: new Map(), byInference: new Map() };
+      const inferenceId = settlement.request.inferenceId;
+      const target = inferenceId ? (bucket.byInference.get(inferenceId) ?? new Map()) : bucket.missingInference;
+      target.set(settlement.eventId, settlement.outcome);
+      if (inferenceId) bucket.byInference.set(inferenceId, target);
+      settlementIndex.set(key, bucket);
     }
   }
   const attemptOutcome = (event) => {
     const matches = new Map();
     for (const key of lifecycleKeys(event)) {
-      const settlement = settlementIndex.get(key);
-      if (settlement && !settlement.ambiguous) matches.set(settlement.eventId, settlement.outcome);
+      const bucket = settlementIndex.get(key);
+      if (!bucket) continue;
+      const inferenceId = event.request.inferenceId;
+      const candidates = inferenceId
+        ? [...bucket.missingInference, ...(bucket.byInference.get(inferenceId) ?? [])]
+        : bucket.byInference.size === 1
+          ? [...bucket.missingInference, ...[...bucket.byInference.values()][0]]
+          : [...bucket.missingInference];
+      for (const [eventId, outcome] of candidates) matches.set(eventId, outcome);
     }
     if (matches.size === 1 && [...matches.values()][0]) return [...matches.values()][0];
     return event.outcome ?? null;
