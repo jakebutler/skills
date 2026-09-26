@@ -113,6 +113,26 @@ try {
     assert.throws(() => workerOnly.enqueue("captureLesson", { idempotencyKey: "wrong-role" }), /requires a coordinator writer principal/);
     workerOnly.close();
 
+    // A cache written before role enforcement cannot let an invalid row block a
+    // valid worker finalization: preserve the old payload as quarantine evidence.
+    const oldRoleFile = path.join(dir, "old-role.db");
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const oldRoleDb = new DatabaseSync(oldRoleFile);
+    oldRoleDb.exec("CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);");
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 1)").run("old-lesson", "worker:worker@machine-1", "captureLesson", JSON.stringify({ idempotencyKey: "old-lesson" }));
+    oldRoleDb.prepare("INSERT INTO outbox (idempotency_key, principal, operation, args, state, created_at) VALUES (?, ?, ?, ?, 'pending', 2)").run("new-finalize", "worker:worker@machine-1", "finalizeAttempt", JSON.stringify({ idempotencyKey: "new-finalize" }));
+    oldRoleDb.close();
+    const upgradedRoleCache = openLocalCache(oldRoleFile, { writer: { subject: "worker@machine-1", role: "worker" } });
+    assert.equal(upgradedRoleCache.outbox()[0].state, "quarantined");
+    const replayed = [];
+    const roleClient = {
+      principalFor: (operation) => ({ subject: "worker@machine-1", role: "worker", invoke: roleClient[operation] }),
+      finalizeAttempt: async (args) => { replayed.push(args.idempotencyKey); return { accepted: true }; },
+    };
+    assert.deepEqual(await upgradedRoleCache.replay(roleClient), { accepted: 1, quarantined: 0, conflicts: [], pending: 0 });
+    assert.deepEqual(replayed, ["new-finalize"]);
+    upgradedRoleCache.close();
+
     const offline = openLocalCache(path.join(dir, "offline-identity.db"), { writer: { subject: "coord", role: "coordinator" } });
     offline.enqueue("captureLesson", { idempotencyKey: "offline-1" });
     assert.deepEqual(await offline.replay({ principalFor: async () => { throw failure("outcome-unknown"); }, captureLesson: async () => assert.fail("offline identity must not send") }), { accepted: 0, quarantined: 0, conflicts: [], pending: 1 });

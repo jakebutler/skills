@@ -32,6 +32,16 @@ export function openLocalCache(file, { writer = null } = {}) {
     CREATE TABLE IF NOT EXISTS reads (key TEXT NOT NULL, scope_key TEXT NOT NULL, principal TEXT NOT NULL, value TEXT NOT NULL, source_digest TEXT, fetched_at INTEGER NOT NULL, PRIMARY KEY (key, scope_key, principal));
     CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, principal TEXT NOT NULL, operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, created_at INTEGER NOT NULL);
   `);
+  // A pre-role-enforcement cache may contain a pending row that this principal
+  // could never send. Preserve it as quarantine evidence so it cannot block
+  // valid later rows or be replayed under the wrong role.
+  for (const row of db.prepare("SELECT seq, principal, operation FROM outbox WHERE state = 'pending'").all()) {
+    const storedRole = String(row.principal).split(":", 1)[0];
+    const expectedRole = OUTBOX_OPERATION_ROLES[row.operation];
+    if (storedRole !== "legacy" && expectedRole && storedRole !== expectedRole) {
+      db.prepare("UPDATE outbox SET state = 'quarantined', error = ? WHERE seq = ? AND state = 'pending'").run(`wrong-role: ${row.operation} requires a ${expectedRole} writer principal`, row.seq);
+    }
+  }
 
   function enqueue(operation, args, { now = Date.now() } = {}) {
     // Ownership (create/assign/claim/enter) and non-idempotent writes never queue.

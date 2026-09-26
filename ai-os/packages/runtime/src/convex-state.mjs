@@ -1,4 +1,5 @@
 import { checkCompatibility } from "./protocol.mjs";
+import { OUTBOX_OPERATION_ROLES } from "./continuity-operations.mjs";
 
 // Shared-state client for the dedicated AI OS Convex service over Convex's HTTP API
 // (POST /api/query and /api/mutation with {path, args, format:"json"}; Bearer auth).
@@ -129,7 +130,7 @@ export async function createConvexStateAdapter({
     finalizeAttempt: (args) => worker.mutation("state:finalizeAttempt", args),
     releaseAttempt: (args) => worker.mutation("state:releaseAttempt", args),
     principalFor: async (operation) => {
-      const role = ["captureLesson", "lessonsFor", "recordArtifact", "recordReview", "createTask", "assignTask", "reopenForRepair", "reconcileAttempt", "exportTask"].includes(operation) ? "coordinator" : "worker";
+      const role = OUTBOX_OPERATION_ROLES[operation] ?? (["lessonsFor", "recordArtifact", "recordReview", "createTask", "assignTask", "reopenForRepair", "reconcileAttempt", "exportTask"].includes(operation) ? "coordinator" : "worker");
       const client = role === "coordinator" ? coordinator : worker;
       const bound = client.bind();
       const identity = await bound.query("state:principal");
