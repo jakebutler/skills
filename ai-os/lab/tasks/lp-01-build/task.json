@@ -43,7 +43,7 @@
         "command": [
           "node",
           "-e",
-          "const h=require('fs').readFileSync('public/index.html','utf8');process.exit(/id=\"signup\"/.test(h)&&/<script/.test(h)?0:1)"
+          "const h=require('fs').readFileSync('public/index.html','utf8');process.exit(/<form\\b[^>]*\\bid\\s*=\\s*[\"']?signup[\"'\\s>]/i.test(h)&&/<script\\b/i.test(h)?0:1)"
         ],
         "timeoutMs": 10000
       }

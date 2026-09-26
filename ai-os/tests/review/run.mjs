@@ -93,6 +93,7 @@ try {
   const candidate = freezeCandidate({ repoRoot: repo, base, policy, guidance: ["tdd"], acceptance });
   assert.match(candidate.id, /^cand-[0-9a-f]{32}$/);
   assert.deepEqual(candidate.changedFiles, ["src/api.ts"]);
+  assert.match(candidate.patch, /^diff --git/m);
   const checks = [{ command: "npm test", exitCode: 0, headTree: candidate.headTree, outputExcerpt: "3 passed" }];
   const packet = buildReviewPacket(candidate, { checks, contracts: ["src/contract.ts: non-negative cents"] });
   assert.throws(() => buildReviewPacket(candidate, { authorSummary: "trust me, it is fine" }), /raw evidence only/);

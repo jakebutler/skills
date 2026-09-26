@@ -24,6 +24,7 @@ import { createStateAdapter } from "../fixtures/state-adapter.mjs";
 const lab = path.resolve(import.meta.dirname, "../../lab");
 const fakeOpenCode = path.resolve(import.meta.dirname, "../fixtures/fake-opencode.mjs");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-m1-categories-"));
+const exposureLedger = path.join(root, "exposures.jsonl");
 const server = await startFakeDoServer({
   scenarios: {
     "m1-review": (body) => {
@@ -49,6 +50,7 @@ async function run(taskId, overlay, trial) {
   return runLabTask({
     taskDir: path.join(lab, "tasks", taskId),
     root,
+    exposureLedger,
     trial: { campaign: "dev-smoke", arm: "codex-do", trial },
     loop: {
       policy: { ...DEFAULT_POLICY },
@@ -84,6 +86,11 @@ try {
   assert.equal(broken.loopStatus, "ready");
   assert.equal(broken.evaluation.status, "failed");
   results.push(`persistent-backend (seeded defect): loop ready, evaluator failed`);
+  // Every run was recorded as exposure before dispatch.
+  const ledger = fs.readFileSync(exposureLedger, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(ledger.map((entry) => entry.taskId), ["be-01-build", "ag-01-build", "lp-01-build", "be-01-build"]);
+  assert.ok(ledger.every((entry) => entry.kind === "development-smoke" && entry.taskDigest));
+  await assert.rejects(() => runLabTask({ taskDir: path.join(lab, "tasks", "be-01-build"), root, exposureLedger, loop: {} }), /campaign\/arm\/trial/);
   console.log(`M1 categories (mock writer/reviewer, in-memory state): ${results.join("; ")}`);
 } finally {
   await server.close();

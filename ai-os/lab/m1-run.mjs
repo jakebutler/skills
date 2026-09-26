@@ -7,7 +7,9 @@ import fs from "node:fs";
 import { buildWorkerPacket, runFeatureLoop } from "../packages/runtime/src/index.mjs";
 import { evaluate, loadTask, prepareCandidate } from "./runner.mjs";
 
-export async function runLabTask({ taskDir, root, trial, loop }) {
+export async function runLabTask({ taskDir, root, trial, loop, exposureLedger }) {
+  if (!trial?.campaign || !trial?.arm || !trial?.trial) throw new Error("runLabTask needs a campaign/arm/trial");
+  if (!exposureLedger) throw new Error("runLabTask needs an exposure ledger path");
   const task = loadTask(taskDir);
   const coordinator = task.manifest.coordinator;
   if (!coordinator) throw new Error(`${task.identity.id} has no coordinator settings`);
@@ -22,6 +24,10 @@ export async function runLabTask({ taskDir, root, trial, loop }) {
     limits: { wallMs: task.manifest.limits.wallMs },
     stopConditions: ["the brief is contradictory or requires network access"],
   });
+  // Record exposure durably before anything is dispatched: once a model has seen this
+  // task version it is no longer untouched for formal comparisons.
+  const exposure = { taskId: task.identity.id, taskDigest: task.identity.taskDigest, trial, kind: "development-smoke", at: new Date().toISOString() };
+  fs.appendFileSync(exposureLedger, `${JSON.stringify(exposure)}\n`);
   const report = await runFeatureLoop({
     ...loop,
     task: { id: task.identity.id, scope: scaffold.namespace.scope, title: task.identity.id, acceptance: [`hidden evaluator for ${task.identity.id}@${task.identity.version}`] },
@@ -49,7 +55,7 @@ export async function runLabTask({ taskDir, root, trial, loop }) {
     category: task.manifest.category,
     // Development-smoke exposure: this task version is no longer untouched for
     // formal comparisons and must be tracked as seen.
-    exposure: { taskId: task.identity.id, taskDigest: task.identity.taskDigest, trial: trial ?? null, kind: "development-smoke" },
+    exposure,
     loopStatus: report.status,
     blockers: report.blockers,
     evaluation: evaluation ? { status: evaluation.status, checks: evaluation.checks.map(({ name, tests, passed, exitCode }) => ({ name, tests, passed, exitCode })), problems: evaluation.problems } : null,

@@ -19,7 +19,8 @@ export function freezeCandidate({ repoRoot, base, head = "HEAD", policy, guidanc
   const baseCommit = git(repoRoot, "rev-parse", `${base}^{commit}`).trim();
   const headCommit = git(repoRoot, "rev-parse", `${head}^{commit}`).trim();
   const headTree = git(repoRoot, "rev-parse", `${headCommit}^{tree}`).trim();
-  const patch = git(repoRoot, "diff", "--no-color", "--no-ext-diff", `${baseCommit}..${headCommit}`);
+  // --binary so a candidate with binary files can be rebuilt exactly elsewhere.
+  const patch = git(repoRoot, "diff", "--binary", "--no-color", "--no-ext-diff", `${baseCommit}..${headCommit}`);
   const changedFiles = git(repoRoot, "diff", "--name-only", `${baseCommit}..${headCommit}`).split("\n").filter(Boolean);
   const identity = {
     baseCommit,

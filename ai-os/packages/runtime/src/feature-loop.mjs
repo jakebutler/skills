@@ -267,9 +267,12 @@ export async function runFeatureLoop({
         finalReport.status = "blocked";
         finalReport.blockers.push(`shared checkpoint storage unavailable: ${storeError.message}`);
         checkpoint = checkpointFor(finalReport);
-        const parent = root ?? os.tmpdir();
-        fs.mkdirSync(parent, { recursive: true });
-        const localDir = localCheckpointDir ?? fs.mkdtempSync(path.join(parent, "ai-os-checkpoint-"));
+        let localDir = localCheckpointDir;
+        if (!localDir) {
+          const parent = root ?? os.tmpdir();
+          fs.mkdirSync(parent, { recursive: true });
+          localDir = fs.mkdtempSync(path.join(parent, "ai-os-checkpoint-"));
+        }
         const stored = await persistCheckpoint(checkpoint, { store: () => Promise.reject(storeError), localDir });
         finalReport.localCheckpoint = stored.localRecovery;
       }
