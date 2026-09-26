@@ -13,6 +13,13 @@ import { collectPatch, prepareWorkspace, runChecks } from "./worker.mjs";
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const git = (cwd, args, input) => execFileSync("git", args, { cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+const freezeDeep = (value) => {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeDeep(child);
+    Object.freeze(value);
+  }
+  return value;
+};
 
 // Conservative overlap: the part of each path pattern before its first glob
 // character is compared as a prefix. A task with no paths (or "**") is ambiguous and
@@ -73,6 +80,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
   const quarantine = [];
   const candidates = [];
   const owned = [integration.dir];
+  let preservedDir = null;
   let sequence = 0;
   let head = integration.baseCommit;
 
@@ -110,6 +118,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
 
   const reject = (entry, reason, payload = entry.patch) => {
     quarantine.push({ ...entry, patch: payload ?? null, reason });
+    if (preservedDir) fs.writeFileSync(path.join(preservedDir, "manifest.json"), JSON.stringify(manifest(), null, 2));
     return { accepted: false, reason };
   };
 
@@ -151,7 +160,13 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
     refuseIfClosed("integration");
     if (!submissions.length) throw new Error("nothing accepted to integrate");
     if (!Array.isArray(checks) || !checks.length) throw new Error("at least one combined check is required");
-    const results = runChecks(integration.dir, checks);
+    const checkWorkspace = prepareWorkspace({ sourceRepo: integration.dir, baseCommit: head, root });
+    owned.push(checkWorkspace.dir);
+    const results = runChecks(checkWorkspace.dir, checks);
+    const dirtyCheckWorkspace = git(checkWorkspace.dir, ["status", "--porcelain", "--untracked-files=all"]).trim();
+    if (dirtyCheckWorkspace) {
+      results.push({ command: "integration check workspace clean", exitCode: 1, timedOut: false, tests: null, passed: false, outputExcerpt: "checks modified the clean candidate workspace" });
+    }
     const candidate = {
       id: `candidate-${candidates.length + 1}`,
       baseCommit: integration.baseCommit,
@@ -162,7 +177,7 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       checks: results,
       status: results.every((result) => result.passed) ? "combined-checks-passed" : "combined-checks-failed",
     };
-    candidates.push(Object.freeze(structuredClone(candidate)));
+    candidates.push(freezeDeep(structuredClone(candidate)));
     return candidate;
   }
 
@@ -176,15 +191,16 @@ export function createIntegrationLane({ sourceRepo, baseCommit, root, provenance
       baseCommit: integration.baseCommit,
       head,
       leases: leaseHistory.map(({ leaseId, taskId, holder, permittedPaths, base, state, reason }) => ({ leaseId, taskId, holder, permittedPaths: [...permittedPaths], base, state, reason: reason ?? null })),
-      submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families })),
+      submissions: submissions.map(({ id, taskId, patchHash, headAfter, families }) => ({ id, taskId, patchHash, headAfter, families: [...families] })),
       quarantine: quarantine.map(({ taskId, leaseId, patchHash, patch, reason }) => ({ taskId, leaseId, patchHash, patch, reason })),
-      candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes })),
+      candidates: candidates.map(({ id, headCommit, status, includes }) => ({ id, headCommit, status, includes: [...includes] })),
       cleanup: { owner: "integration-lane", dirs: [...owned] },
     };
   }
 
   // On interruption: keep the manifest and every writer's uncommitted work as patches.
   function preserve(dir) {
+    preservedDir = dir;
     fs.mkdirSync(path.join(dir, "patches"), { recursive: true });
     for (const record of leaseHistory) {
       if (!fs.existsSync(record.dir)) continue;

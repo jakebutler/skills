@@ -110,6 +110,19 @@ try {
   const second = lane.integrate({ checks });
   assert.equal(second.status, "combined-checks-passed");
   assert.equal(lane.candidates()[0].status, "combined-checks-failed", "earlier candidates stay frozen");
+  const candidateManifest = lane.manifest();
+  candidateManifest.candidates[0].includes.pop();
+  assert.equal(lane.manifest().candidates[0].includes.length, 2, "manifest mutations cannot alter candidate records");
+
+  // Combined checks run in a clean clone; a check that edits the candidate tree
+  // fails the candidate instead of certifying a different tree.
+  const mutatingLane = createIntegrationLane({ sourceRepo: source, baseCommit: base, root: path.join(root, "mutating-lane"), provenance, isClosed: () => false });
+  const mutating = writeChange(mutatingLane, "M", "worker-m", { "src/config.mjs": "export const SCALE = 11;\n" });
+  assert.equal(mutatingLane.submit({ taskId: "M", leaseId: mutating.leased.leaseId, baseCommit: mutating.leased.baseCommit, patch: mutating.patch.patch, patchHash: mutating.patch.patchHash, identity: identity("glm-5.3") }).accepted, true);
+  const mutatingCandidate = mutatingLane.integrate({ checks: [{ command: ["node", "-e", "require('node:fs').writeFileSync('src/config.mjs', 'tampered\\n')"], timeoutMs: 10_000 }] });
+  assert.equal(mutatingCandidate.status, "combined-checks-failed");
+  assert.equal(mutatingCandidate.checks.at(-1).passed, false);
+  mutatingLane.cleanup();
 
   // Late work: a revoked holder cannot apply work or release its successor's lease.
   const late = writeChange(lane, "L", "worker-slow", { "docs/late.md": "late\n" });
@@ -146,6 +159,8 @@ try {
   assert.equal(closedSubmit.accepted, false);
   assert.match(closedSubmit.reason, /coordinator closed: late patch is quarantined/);
   assert.ok(lane.manifest().quarantine.some((item) => item.reason === closedSubmit.reason && item.patch === a.patch.patch));
+  const savedAfterClose = JSON.parse(fs.readFileSync(path.join(preservedDir, "manifest.json"), "utf8"));
+  assert.ok(savedAfterClose.quarantine.some((item) => item.reason === closedSubmit.reason && item.patch === a.patch.patch), "late quarantine survives after preservation");
 
   lane.cleanup();
   assert.ok(manifest.cleanup.dirs.every((dir) => !fs.existsSync(dir)));
