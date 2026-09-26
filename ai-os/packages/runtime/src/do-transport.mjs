@@ -63,7 +63,11 @@ function normalizeUsage(usage) {
 const FEATURE_TERMS =
   /\b(?:response_format|json_schema|json mode|structured[_ ]outputs?|tools?|tool_calls?|tool[_ ]calling|tool_choice|function[_ ]calling|stream(?:ing)?|stream_options|max_completion_tokens|reasoning(?:_effort)?|parameters?|fields?|arguments?)\b/i;
 const UNSUPPORTED = /\b(?:unsupported|not supported|does not support|doesn't support|invalid|unrecognized|unknown (?:parameter|field|argument))\b/i;
-const MISSING_MODEL = /\bmodel\b[^.]*\b(?:not found|does not exist|unknown|unavailable|not available)\b|\b(?:unknown|invalid) model\b/i;
+// A model id (letters, digits, . _ : / -) directly followed by a not-found phrase,
+// or an explicit "model not found"/"unknown model" diagnostic. Option errors that
+// merely mention "unknown parameter" elsewhere do not match.
+const MISSING_MODEL =
+  /\bmodel(?:\s+['"`]?[\w.:/-]+['"`]?)?\s+(?:not found|does not exist|is not available|is unavailable|unavailable)\b|\b(?:unknown|invalid|unsupported) model\b|\bmodel_not_found\b/i;
 
 function classifyHttp(status, body) {
   if (status === 401 || status === 403) return { class: "auth", scope: "account", retryable: false };

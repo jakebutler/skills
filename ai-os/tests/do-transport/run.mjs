@@ -135,6 +135,8 @@ try {
   assert.equal((await call("fake-no-streaming")).error.scope, "request", "unsupported streaming is a request option");
   assert.equal((await call("fake-404-streaming-id")).error.scope, "model", "feature words inside a model id do not hide a missing model");
   assert.equal((await call("fake-400-unknown-model")).error.scope, "model");
+  assert.equal((await call("fake-400-dotted-missing")).error.scope, "model", "dotted model ids");
+  assert.equal((await call("fake-400-unknown-option")).error.scope, "request", "unknown option is not a missing model");
   assert.equal((await call("fake-unsupported-format")).error.scope, "request");
   const crlf = await call("fake-crlf-stream", { stream: true });
   assert.equal(crlf.status, "completed");
