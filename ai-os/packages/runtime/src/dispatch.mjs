@@ -205,6 +205,7 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     const usageErrors = amountErrors(usage, ESTIMATE_KEYS, "usage");
     if (usageErrors.length) throw new Error(usageErrors.join("; "));
     found.settled = settlement;
+    found.outcome = outcome;
     if (outcome === "uncertain" || !usage) {
       found.state = outcome === "uncertain" ? "uncertain" : "settled-usage-unknown";
       return snapshot(found);
@@ -247,7 +248,8 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     if (["entered", "uncertain", "reconciled-completed"].includes(failed.state)) {
       return { ok: false, code: "unreconciled", reasons: [`failed attempt is ${failed.state}; reconcile its effects before fallback`] };
     }
-    if (!FAILED_STATES.has(failed.state)) {
+    const failedWithoutUsage = failed.state === "settled-usage-unknown" && failed.outcome === "failure";
+    if (!FAILED_STATES.has(failed.state) && !failedWithoutUsage) {
       return { ok: false, code: "invalid-request", reasons: [`permit ${failed.id} is ${failed.state}, not a failed attempt`] };
     }
     const blocked = [];

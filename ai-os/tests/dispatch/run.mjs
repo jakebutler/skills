@@ -265,6 +265,22 @@ assert.throws(() => createDispatcher({ policy, provenance: createProvenance("t")
   assert.equal(dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: never.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "invalid-request", "a released permit is not a failure");
 }
 
+// A classified failure without usage data (e.g. HTTP 5xx) can still fall back; its
+// reservation stays charged.
+{
+  const { dispatcher, request } = setup();
+  const failed = dispatcher.permit(request(glm));
+  dispatcher.enter(failed.id);
+  dispatcher.settle(failed.id, { outcome: "failure" });
+  assert.equal(dispatcher.usage().credits, 0.5);
+  assert.equal(dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: failed.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).ok, true);
+  const unknownSuccess = setup();
+  const ok = unknownSuccess.dispatcher.permit(unknownSuccess.request(glm));
+  unknownSuccess.dispatcher.enter(ok.id);
+  unknownSuccess.dispatcher.settle(ok.id, { outcome: "success" });
+  assert.equal(unknownSuccess.dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: ok.id, request: unknownSuccess.request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "invalid-request");
+}
+
 // Review permits require an independent reviewer.
 {
   const { dispatcher, request, provenance } = setup();
