@@ -14,9 +14,9 @@
 | convex | 6 | **keep** | Both first instance repos are Convex-backed. Self-contained vertical; no overlaps. |
 | impeccable | 1 (62 files) | **keep** | The frontend design/UX route in the routing matrix. Monolithic but internally progressive; do not modularize in v1. |
 | marketingskills | 17 | **keep, fenced** | Lives with the parallel GTM swarm (decision #9). The engineering OS borrows only the product-facing subset via the `docs/gtm/` handoff interface. **Engineering-OS subset for Jake's audit (D9):** `copywriting`, `copy-editing`, `marketing-psychology` (conversion), `onboarding` (UX copy), `site-architecture`, `product-marketing`, `seo-audit`. The other ten (`ai-seo`, `analytics`, `aso`, `content-strategy`, `customer-research`, `emails`, `image`, `launch`, `marketing-ideas`, `social`) stay GTM-swarm-only. |
-| bmad | 44 | **dropped** (user decision D2, 2026-07-12) | A complete competing framework — two sources of process truth. Not wired anywhere; remove from auto-activation keyword lists. The auditor role already absorbed its one good idea (adversarial elicitation). Files may stay in the repo as reference; the OS never routes to them. |
-| openspec | 3 | **deprecate (from OS path)** | Its proposal→apply→archive SDD pipeline duplicates the spec workflow + task docs. Keep the files; remove from the active toolset. |
-| gsd | 1 | **experiment** | Autonomous build orchestrator overlaps with the orchestrator role itself. Evaluate for unattended greenfield builds only (pairs with the optional FEATURE-LIST module). |
+| bmad | 44 | **removed** (D23, 2026-09-26; supersedes D2 retain-as-reference) | Competing framework with its own process truth. Deleted from `skills/`; history stays in Git. Not exported or installable. |
+| openspec | 3 | **removed** (D23, 2026-09-26) | Its proposal→apply→archive pipeline was a second task/progress authority. Deleted from `skills/`; history stays in Git. |
+| gsd | 1 | **removed** (D23, 2026-09-26; experiment lane cancelled) | Autonomous orchestrator with its own subprocess commits and `.gsd/` state. Deleted from `skills/`; no comparison arm. |
 
 ## Environment skill dedupe (decision #14)
 
@@ -26,7 +26,7 @@
 | TDD | `tdd` (matt-pocock), wired to the implement-tdd workflow | `test-driven-development` **deprecate** from active use |
 | PRD breakdown | `prd-to-issues` (backbone step) | `prd-to-plan` **keep** as the non-GitHub alternative (local plans/ output) |
 | Plan write/execute | OS workflow specs + `dev/active/` task docs | `writing-plans`, `executing-plans` **deprecate** from the OS path |
-| Brainstorm/elicit | `brainstorming` (installed) | `bmad-brainstorming`, `bmad-advanced-elicitation` **hold** with BMAD |
+| Brainstorm/elicit | `brainstorming` (installed) | `bmad-brainstorming`, `bmad-advanced-elicitation` **removed** with BMAD (D23) |
 | Review | one fresh-context reviewer when warranted; concurrent specialists for concrete High-risk/proof triggers | `code-reviewer`, `architect-review` stances merge into reviewer focuses; Fable remains exceptional |
 | Web research | Terra or Sol through Codex (routing v0.9) | `research` (GLM-5) **keep** as the cross-family alternate route |
 | Session rituals | template workflows commit / commit-pr / wrap-session | `prove`, `publish-slice`, `wrap-session` **keep as repo-specific bindings** — they ARE the Lower dB instance of those workflows; the instance manifest maps to them rather than replacing them |
@@ -39,8 +39,8 @@
 1. ~~Generalize the three codex-* skills~~ — done 2026-07-08; live in `ai-os/skills/`.
 2. Instance manifests must bind the session-ritual roles to existing repo skills where
    they exist (Lower dB) and to the template workflows where they don't (FreshProof).
-3. Remove openspec, writing-plans/executing-plans, and bmad (D2) from any
-   auto-activation hook keyword lists so deprecated/dropped paths don't resurrect.
+3. ~~Remove openspec, writing-plans/executing-plans, and bmad (D2) from any
+   auto-activation hook keyword lists so deprecated/dropped paths don't resurrect.~~ Superseded: the packs were deleted (D23), and `skills/registry.json` rejects removed ids.
 4. Re-run this inventory after both instances ship; promote/demote based on actual use.
 5. ~~Build and validate the GLM frontend-patch shell skill~~ — runner implemented and
    globally installed 2026-07-14 at `skills/glm-frontend-patch/`. The first identical

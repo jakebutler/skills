@@ -23,14 +23,6 @@ This repository stores curated AI/dev skill packs under `skills/`.
     - plus the related `convex-quickstart` and `convex-setup-auth` helpers
 - `skills/impeccable/`
   - Full `pbakaus/impeccable` skill pack
-- `skills/gsd/`
-  - GSD orchestrator skill
-- `skills/openspec/`
-  - `openspec-proposal`
-  - `openspec-apply`
-  - `openspec-archive`
-- `skills/bmad/`
-  - BMAD core skills and workflow skills
 
 ## Source Notes
 
@@ -38,6 +30,7 @@ This repository stores curated AI/dev skill packs under `skills/`.
 - Marketing skills source: `coreyhaines31/marketingskills`
 - Convex source: `get-convex/agent-skills`
 - Impeccable source: `pbakaus/impeccable`
-- GSD source: `gsd-build/gsd-2`
-- OpenSpec source: `chyiiiiiiiiiiii/openspec-skills`
-- BMAD source: `bmad-code-org/BMAD-METHOD`
+
+GSD, OpenSpec and BMAD were removed on 2026-09-26 (AI OS decision D23). Their
+history remains in Git; they are not maintained, exported or installable from here.
+The AI OS eligibility registry for retained skills is `ai-os/skills/registry.json`.

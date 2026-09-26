@@ -268,6 +268,7 @@ ai-os/
 | D20 | Code review uses two independent standard lanes against one frozen candidate: fresh-context native GPT-5.6 Sol at xhigh and Claude Opus 5. Fable is an optional third principal-engineer/architect escalation only after a concrete trigger and never replaces either lane. |
 | D21 | Skill improvement remains proposal/PR-only at every maturity level: validation gates may authorize a reviewable candidate, never direct live-file adoption or merge. Scheduled proposal runs require a separate human activation decision and cannot edit root instructions, hooks, or routes. See `SKILL-IMPROVEMENT.md` v0.2 and epic #2. |
 | D22 | Tier B solution learning uses one versioned candidate contract and stable semantic-slug identity. Commit and wrap-session reuse one fingerprint; newer current evidence outranks stale sessions; independent grounding blocks contradicted claims; headless discoverability gaps are report-only. Legacy date-prefixed paths migrate only in reviewed PRs. See `SOLUTION-LEARNING.md` and issue #4. |
+| D23 | GSD, OpenSpec and BMAD are removed from maintained source, exports and installers (v0.10 factory plan decision D22, 2026-09-26), superseding D2 retain-as-reference and the GSD experiment verdict. Matt Pocock is the primary engineering guidance family; Convex, Impeccable and selected copy skills stay task-scoped. Eligibility is enforced by `skills/registry.json`, not prose. |
 
 ### v0.2 context additions (same session)
 
