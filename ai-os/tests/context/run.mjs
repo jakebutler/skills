@@ -66,6 +66,7 @@ try {
   git("checkout", "--", "src/crlf.mjs");
   const filteredTree = git("rev-parse", "HEAD^{tree}");
   assert.deepEqual(indexSnapshot({ repoRoot: repo, tree: filteredTree, scope: [{ path: "src/crlf.mjs" }] }).errors, []);
+  assert.deepEqual(indexSnapshot({ repoRoot: path.join(repo, "src"), tree: filteredTree, scope: [{ path: "crlf.mjs" }] }).errors, []);
   // Indexing hashes the same bytes that supplied the chunks, even if a file changes
   // between scope resolution and indexing.
   const originalRead = fs.readFileSync;

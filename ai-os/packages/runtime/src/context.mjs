@@ -73,7 +73,10 @@ export function indexSnapshot({ repoRoot, tree, scope, excludes = [] }) {
     // different from the chunks we are about to build.
     const bytes = file.bytes;
     const repoPath = `${prefix}${file.path}`;
-    if (!expected || expected !== cleanBlobId(repoRoot, repoPath, bytes)) {
+    // --path is interpreted relative to the hash-object working directory. Use
+    // the scope-relative path so nested repo roots still load the repository's
+    // clean-filter attributes, while treeBlob keeps the repository-relative path.
+    if (!expected || expected !== cleanBlobId(repoRoot, file.path, bytes)) {
       errors.push(`${file.path}: worktree bytes do not match tree ${tree.slice(0, 12)}`);
       continue;
     }
