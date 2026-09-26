@@ -126,7 +126,6 @@ const isRedactedDetailId = (value) => value && typeof value === "object" && valu
   && (!value.legacyDigest || /^[a-f0-9]{32}$/.test(value.legacyDigest))
   && (value.digest || value.legacyDigest);
 const legacyRedactedDetailId = /^_?invalid:([a-f0-9]{32})$/;
-const historicalGeneratedKey = (value) => typeof value === "string" && (value.startsWith("inference:") || /^event:[a-f0-9]{64}$/.test(value));
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
@@ -273,7 +272,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
   const snapshotProvenance = value.schemaVersion === TELEMETRY_SCHEMA_VERSION && Boolean(value.eventId && value.dedupKey);
   const explicitKey = snapshotProvenance && typeof value.dedupKeyExplicit === "boolean"
     ? value.dedupKeyExplicit
-    : Boolean(value.dedupKey) && !(snapshotProvenance && value.dedupKeyExplicit === undefined && historicalGeneratedKey(value.dedupKey));
+    : Boolean(value.dedupKey) || value.dedupKeyExplicit === true;
   Object.defineProperty(normalized, "dedupKeyExplicit", { value: explicitKey, enumerable: false, writable: true, configurable: true });
   const integrity = normalizedIntegrity(value.integrity);
   if (integrity) normalized.integrity = integrity;
