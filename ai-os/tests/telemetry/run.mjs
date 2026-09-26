@@ -185,6 +185,27 @@ const snapshotMergeReport = buildTelemetryReport({ events: [oldSnapshotAttempt, 
 assert.equal(snapshotMergeReport.eventCount, 1, "provider observations merge with parent snapshots despite old dedup keys");
 assert.equal(snapshotMergeReport.attempts.succeeded, 1);
 
+const providerAttemptScoped = createTelemetryLedger();
+providerAttemptScoped.emit({ kind: "provider-observation", attemptId: "attempt-b", inferenceId: "inference-shared", outcome: "success" });
+providerAttemptScoped.emit({ kind: "attempt", attemptId: "attempt-a", inferenceId: "inference-shared", details: { permitId: "permit-a" } });
+providerAttemptScoped.emit({ kind: "attempt", attemptId: "attempt-b", inferenceId: "inference-shared", details: { permitId: "permit-b" } });
+const providerAttemptScopedReport = providerAttemptScoped.report();
+assert.equal(providerAttemptScopedReport.attempts.succeeded, 1, "provider outcomes stay bound to their explicit attempt");
+assert.equal(providerAttemptScopedReport.attempts.unknown, 1);
+
+const legacyParentSnapshot = {
+  schemaVersion: 1,
+  eventId: "legacy-event",
+  dedupKey: "legacy-dedup",
+  kind: "reservation",
+  sessionId: "session-legacy",
+  taskId: "task-legacy",
+  attemptId: "attempt-legacy",
+  details: { permitId: "_invalid:5671e89878fa30fffbebf3b2f0124fd8" },
+};
+const legacyReport = buildTelemetryReport({ events: [legacyParentSnapshot, { kind: "settlement", sessionId: "session-legacy", taskId: "task-legacy", attemptId: "attempt-legacy", details: { permitId: "bad permit!" }, outcome: "success" }] });
+assert.equal(legacyReport.reconciliation.reconciled, true, "legacy redacted IDs migrate stably on re-ingestion");
+
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
 const redactedReservation = invalidReingest.snapshot().events[0];

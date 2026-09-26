@@ -108,8 +108,9 @@ const safeId = (value) => {
   return text && text.length <= 256 ? text : null;
 };
 const digest = (value) => crypto.createHash("sha256").update(value).digest("hex");
-const redactedDetailId = (key, value) => ({ kind: REDACTED_DETAIL_ID.kind, digest: digest(`${key}:${typeof value}:${String(value)}`).slice(0, 32) });
+const redactedDetailId = (key, value) => ({ kind: REDACTED_DETAIL_ID.kind, digest: digest(`${key}:${String(value)}`).slice(0, 32) });
 const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind && /^[a-f0-9]{32}$/.test(value.digest);
+const legacyRedactedDetailId = /^_invalid:([a-f0-9]{32})$/;
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
@@ -149,7 +150,7 @@ function normalizeScope(scope) {
   return Object.keys(result).length ? result : null;
 }
 
-function redactDetails(details) {
+function redactDetails(details, { allowLegacyMarkers = false } = {}) {
   const input = details && typeof details === "object" ? details : {};
   const output = {};
   for (const key of DETAIL_KEYS) {
@@ -158,7 +159,9 @@ function redactDetails(details) {
     else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
     else if (DETAIL_ID_KEYS.has(key)) {
+      const legacy = allowLegacyMarkers && typeof value === "string" ? legacyRedactedDetailId.exec(value) : null;
       if (isRedactedDetailId(value)) output[key] = { kind: value.kind, digest: value.digest };
+      else if (legacy) output[key] = { kind: REDACTED_DETAIL_ID.kind, digest: legacy[1] };
       else if (typeof value === "string" && SAFE_DETAIL_ID.test(value)) output[key] = value;
       else if (value !== null && value !== undefined) output[key] = redactedDetailId(key, value);
     }
@@ -210,7 +213,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     attemptId: safeId(value.attemptId),
   };
   const request = normalizeRequest(value.request, inferenceId);
-  const details = redactDetails(value.details);
+  const details = redactDetails(value.details, { allowLegacyMarkers: value.schemaVersion === TELEMETRY_SCHEMA_VERSION && Boolean(value.eventId && value.dedupKey) });
   const stableIdentity = {
     kind,
     ...ids,
@@ -296,6 +299,7 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
       && ["attempt", "provider-observation"].includes(existing.kind)
       && existing.sessionId === event.sessionId
       && existing.taskId === event.taskId
+      && (!existing.attemptId || !event.attemptId || existing.attemptId === event.attemptId)
       && existing.request.inferenceId === event.request.inferenceId
       && compatibleLifecycle(existing, event));
     return candidates.length === 1 ? candidates[0] : null;
