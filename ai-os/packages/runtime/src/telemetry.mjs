@@ -108,8 +108,23 @@ const safeId = (value) => {
   return text && text.length <= 256 ? text : null;
 };
 const digest = (value) => crypto.createHash("sha256").update(value).digest("hex");
-const redactedDetailId = (key, value) => ({ kind: REDACTED_DETAIL_ID.kind, digest: digest(`${key}:${String(value)}`).slice(0, 32) });
-const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind && /^[a-f0-9]{32}$/.test(value.digest);
+const redactedDetailId = (key, value) => {
+  let serialized;
+  try {
+    serialized = typeof value === "string" ? value : JSON.stringify(stable(value));
+  } catch {
+    serialized = String(value);
+  }
+  return {
+    kind: REDACTED_DETAIL_ID.kind,
+    digest: digest(`${key}:${typeof value}:${serialized}`).slice(0, 32),
+    ...(typeof value === "string" ? { legacyDigest: digest(`${key}:${value}`).slice(0, 32) } : {}),
+  };
+};
+const isRedactedDetailId = (value) => value && typeof value === "object" && value.kind === REDACTED_DETAIL_ID.kind
+  && (!value.digest || /^[a-f0-9]{32}$/.test(value.digest))
+  && (!value.legacyDigest || /^[a-f0-9]{32}$/.test(value.legacyDigest))
+  && (value.digest || value.legacyDigest);
 const legacyRedactedDetailId = /^_invalid:([a-f0-9]{32})$/;
 
 function stable(value) {
@@ -160,8 +175,8 @@ function redactDetails(details, { allowLegacyMarkers = false } = {}) {
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
     else if (DETAIL_ID_KEYS.has(key)) {
       const legacy = allowLegacyMarkers && typeof value === "string" ? legacyRedactedDetailId.exec(value) : null;
-      if (isRedactedDetailId(value)) output[key] = { kind: value.kind, digest: value.digest };
-      else if (legacy) output[key] = { kind: REDACTED_DETAIL_ID.kind, digest: legacy[1] };
+      if (isRedactedDetailId(value)) output[key] = { kind: value.kind, ...(value.digest ? { digest: value.digest } : {}), ...(value.legacyDigest ? { legacyDigest: value.legacyDigest } : {}) };
+      else if (legacy) output[key] = { kind: REDACTED_DETAIL_ID.kind, legacyDigest: legacy[1] };
       else if (typeof value === "string" && SAFE_DETAIL_ID.test(value)) output[key] = value;
       else if (value !== null && value !== undefined) output[key] = redactedDetailId(key, value);
     }
@@ -307,7 +322,14 @@ export function createTelemetryLedger({ now = () => Date.now(), source = null, p
   const ingestOne = (input) => {
     const event = normalizeTelemetryEvent(input, { now, source, policyVersion });
     const existing = events.get(event.dedupKey);
-    if (!existing) {
+    const conflictingObservation = existing
+      && existing.kind !== event.kind
+      && ["attempt", "provider-observation"].includes(existing.kind)
+      && ["attempt", "provider-observation"].includes(event.kind)
+      && existing.attemptId && event.attemptId
+      && existing.attemptId !== event.attemptId;
+    if (conflictingObservation) event.dedupKey = `collision:${digest(JSON.stringify([event.dedupKey, event.eventId]))}`;
+    if (!existing || conflictingObservation) {
       const observation = observationMatch(event);
       if (!observation) events.set(event.dedupKey, event);
       else {
@@ -404,6 +426,10 @@ function reconciliationKey(event) {
 function sameLifecycleIdentity(left, right) {
   if (left === right) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (left.kind === REDACTED_DETAIL_ID.kind && right.kind === REDACTED_DETAIL_ID.kind) {
+    const leftDigests = new Set([left.digest, left.legacyDigest].filter(Boolean));
+    return [right.digest, right.legacyDigest].filter(Boolean).some((value) => leftDigests.has(value));
+  }
   return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
 }
 

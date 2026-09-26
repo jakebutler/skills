@@ -193,6 +193,13 @@ const providerAttemptScopedReport = providerAttemptScoped.report();
 assert.equal(providerAttemptScopedReport.attempts.succeeded, 1, "provider outcomes stay bound to their explicit attempt");
 assert.equal(providerAttemptScopedReport.attempts.unknown, 1);
 
+const conflictingObservationKeys = createTelemetryLedger();
+conflictingObservationKeys.emit({ kind: "provider-observation", attemptId: "attempt-b", inferenceId: "inference-conflict", outcome: "success" });
+conflictingObservationKeys.emit({ kind: "attempt", attemptId: "attempt-a", inferenceId: "inference-conflict" });
+const conflictingObservationReport = conflictingObservationKeys.report();
+assert.equal(conflictingObservationReport.eventCount, 2, "conflicting explicit attempt IDs cannot merge through a shared dedup key");
+assert.equal(conflictingObservationReport.attempts.unknown, 1);
+
 const legacyParentSnapshot = {
   schemaVersion: 1,
   eventId: "legacy-event",
@@ -205,6 +212,11 @@ const legacyParentSnapshot = {
 };
 const legacyReport = buildTelemetryReport({ events: [legacyParentSnapshot, { kind: "settlement", sessionId: "session-legacy", taskId: "task-legacy", attemptId: "attempt-legacy", details: { permitId: "bad permit!" }, outcome: "success" }] });
 assert.equal(legacyReport.reconciliation.reconciled, true, "legacy redacted IDs migrate stably on re-ingestion");
+
+const malformedPermitTypes = createTelemetryLedger();
+malformedPermitTypes.emit({ kind: "reservation", inferenceId: "inference-types", attemptId: "attempt-types", details: { permitId: 1 } });
+malformedPermitTypes.emit({ kind: "reservation", inferenceId: "inference-types", attemptId: "attempt-types", details: { permitId: [1] } });
+assert.equal(malformedPermitTypes.report().reconciliation.reservations, 2, "distinct malformed permit values retain separate identities");
 
 const invalidReingest = createTelemetryLedger();
 invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
