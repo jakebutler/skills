@@ -83,13 +83,15 @@ assert.equal(providerOutcome.report().attempts.failed, 1);
 // A report rebuilt from an already-deduplicated ledger retains source and
 // integrity evidence rather than normalizing it away.
 const conflicting = createTelemetryLedger();
-conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "host" }, details: { status: "first" } });
-conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "provider" }, details: { status: "second" } });
+conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "host" }, details: { status: "success" } });
+conflicting.emit({ kind: "attempt", dedupKey: "conflict-1", source: { name: "provider" }, details: { status: "failure" } });
 const conflictReport = conflicting.report();
 assert.equal(conflictReport.evidence.events[0].reportedSources.length, 2);
 assert.ok(conflictReport.evidence.events[0].integrity.conflicts.includes("event.details.status"));
 const redactedIntegrity = buildTelemetryReport({ events: [{ kind: "attempt", integrity: { conflicts: ["private prompt: do-not-copy", "event.details.status"] } }] });
 assert.doesNotMatch(JSON.stringify(redactedIntegrity), /do-not-copy/);
+const redactedDetails = buildTelemetryReport({ events: [{ kind: "attempt", details: { status: "private prompt: secret-123", modelFamily: "event.secret-123" } }] });
+assert.doesNotMatch(JSON.stringify(redactedDetails), /secret-123/);
 
 ledger.ingest([
   { kind: "reservation", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 0, resourceCategory: "downstream-credits", cost: { credits: 1 } },

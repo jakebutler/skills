@@ -67,6 +67,23 @@ const DETAIL_KEYS = Object.freeze([
   "settlementId",
   "status",
 ]);
+const DETAIL_BOOLEAN_KEYS = new Set(["acceptedChange", "criticalContextOmission", "intervention", "rework", "severeDefect"]);
+const DETAIL_NUMERIC_KEYS = new Set(["checksPassed", "checksTotal", "findingsCount", "falsePositiveFindings", "confirmedFindings"]);
+const DETAIL_ENUMS = Object.freeze({
+  attemptKind: ["initial", "repair"],
+  contextOmission: ["critical", "non-critical", "unknown"],
+  failureClass: ["transport", "capability", "malformed", "interrupted", "quality-repair-exhausted", "policy", "auth", "quota"],
+  outcomeClass: ["success", "failure", "uncertain", "partial", "unknown"],
+  reviewDisposition: ["no-findings", "findings", "incomplete", "failed", "timeout", "ineligible"],
+  role: ["read", "implement", "review", "helper"],
+  severity: ["P0", "P1", "P2", "P3"],
+  status: ["success", "succeeded", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "queued", "running", "passed", "partial", "truncated", "results", "no-results"],
+  modelFamily: ["openai", "anthropic", "zai-glm", "deepseek", "moonshot-kimi", "alibaba-qwen", "meta-llama", "mistral", "google-gemma", "google-gemini", "unknown"],
+});
+const DETAIL_ID_KEYS = new Set(["candidateId", "permitId", "settlementId"]);
+const SAFE_DETAIL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_CONFLICT_PATH = /^event\.(?:schemaVersion|eventId|dedupKey|at|policyVersion|sessionId|taskId|attemptId|kind|purpose|funding|resourceCategory|outcome|scope|scope\.(?:projectId|audience|lab|lab\.(?:campaign|arm|trial))|source\.(?:kind|name|version)|request\.(?:host|provider|model|family|inferenceId)|usageRequested\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|usageReturned\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|cost\.(?:credits|cashEquivalentUsd|actualCashUsd)|time\.(?:latencyMs|queueDelayMs|humanEvalMinutes|overheadMs)|details\.(?:acceptedChange|attemptKind|candidateId|checksPassed|checksTotal|contextOmission|criticalContextOmission|failureClass|findingsCount|falsePositiveFindings|confirmedFindings|intervention|modelFamily|outcomeClass|permitId|rework|reviewDisposition|role|severeDefect|settlementId|status)|duplicateReports|reportedSources)$/;
+const TELEMETRY_OUTCOMES = new Set(["success", "succeeded", "passed", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "partial", "truncated", "results", "no-results"]);
 const KIND_PRIORITY = Object.freeze({
   unknown: 0,
   "provider-observation": 1,
@@ -134,8 +151,10 @@ function redactDetails(details) {
   const output = {};
   for (const key of DETAIL_KEYS) {
     const value = input[key];
-    if (typeof value === "boolean" || Number.isFinite(value)) output[key] = value;
-    else if (typeof value === "string" && value.length <= 256) output[key] = value;
+    if (DETAIL_BOOLEAN_KEYS.has(key) && typeof value === "boolean") output[key] = value;
+    else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
+    else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
+    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string" && SAFE_DETAIL_ID.test(value)) output[key] = value;
   }
   return output;
 }
@@ -162,7 +181,7 @@ function normalizedReportedSources(value, fallback) {
 
 function normalizedIntegrity(value) {
   if (!value || typeof value !== "object" || !Array.isArray(value.conflicts)) return null;
-  const conflicts = value.conflicts.filter((item) => typeof item === "string" && item.length <= 256 && /^event(?:\.[A-Za-z0-9_$-]+)+$/.test(item));
+  const conflicts = value.conflicts.filter((item) => typeof item === "string" && SAFE_CONFLICT_PATH.test(item));
   return conflicts.length ? { conflicts: [...new Set(conflicts)] } : null;
 }
 
@@ -214,7 +233,7 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     usageReturned: metricObject(value.usageReturned, USAGE_KEYS),
     cost: metricObject(value.cost, COST_KEYS),
     time: metricObject(value.time, TIME_KEYS),
-    outcome: safeId(value.outcome),
+    outcome: TELEMETRY_OUTCOMES.has(value.outcome) ? value.outcome : null,
     details,
     duplicateReports: Number.isInteger(value.duplicateReports) && value.duplicateReports >= 0 ? value.duplicateReports : 0,
     reportedSources: normalizedReportedSources(value.reportedSources, normalizedSource),
@@ -343,6 +362,12 @@ export function buildTelemetryReport(input) {
   const progressEvents = allEvents.filter((event) => !NON_PROGRESS_KINDS.includes(event.kind));
   const ignoredEventCount = allEvents.length - progressEvents.length;
   const attempts = progressEvents.filter((event) => event.kind === "attempt");
+  const settlementOutcomes = new Map();
+  for (const event of progressEvents.filter((item) => item.kind === "settlement")) {
+    const key = event.attemptId ?? event.details.permitId ?? null;
+    if (key && event.outcome) settlementOutcomes.set(key, event.outcome);
+  }
+  const attemptOutcome = (event) => event.outcome ?? settlementOutcomes.get(event.attemptId ?? event.details.permitId ?? null) ?? null;
   const taskEvents = progressEvents.filter((event) => event.kind === "task");
   const reviewEvents = progressEvents.filter((event) => event.kind === "review");
   const acceptedChanges = countKnown(progressEvents, (event) => event.details.acceptedChange === true || (event.kind === "change" && ["accepted", "succeeded", "success"].includes(event.outcome)));
@@ -376,9 +401,9 @@ export function buildTelemetryReport(input) {
     reconciliation: reconciliation(progressEvents),
     attempts: {
       denominator: attempts.length,
-      succeeded: countKnown(attempts, (event) => ["success", "succeeded", "passed"].includes(event.outcome)),
-      failed: countKnown(attempts, (event) => ["failure", "failed"].includes(event.outcome)),
-      unknown: countKnown(attempts, (event) => !["success", "succeeded", "passed", "failure", "failed"].includes(event.outcome)),
+      succeeded: countKnown(attempts, (event) => ["success", "succeeded", "passed"].includes(attemptOutcome(event))),
+      failed: countKnown(attempts, (event) => ["failure", "failed"].includes(attemptOutcome(event))),
+      unknown: countKnown(attempts, (event) => !["success", "succeeded", "passed", "failure", "failed"].includes(attemptOutcome(event))),
       rework: countKnown(attempts, (event) => event.details.rework === true || event.details.attemptKind === "repair" || event.kind === "repair"),
       acceptedChanges,
       acceptedChangesPerHour: { value: acceptedChangesPerHour, numerator: acceptedChanges, windowMs },
