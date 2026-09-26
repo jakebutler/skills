@@ -183,6 +183,12 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   assert.deepEqual(lost.reconcile(b.identity, { observed: "not-run" }), { state: "queued" });
   assert.equal(lost.metrics().acceptedCompletions, 1, "a reconciled completion counts as accepted");
   assert.equal(lost.metrics().retryWasteAttempts, 0, "a not-run attempt is not retry waste");
+  const executorRecovery = createScheduler({ capacity: { ...capacity(), executorSlots: 1, reviewReservedSlots: 0 }, now });
+  const executorJob = executorRecovery.submit(writer("executor-recovery"));
+  start(executorRecovery);
+  executorRecovery.executorLost(executorJob.identity);
+  executorRecovery.reconcile(executorJob.identity, { observed: "completed", usage: { credits: 0.25 } });
+  assert.equal(executorRecovery.metrics().acceptedCompletions, 1, "an executor-loss completion counts after reconciliation");
   // A recovered run that completed with a failed result is failed, not succeeded.
   const recovered = createScheduler({ capacity: capacity(), now });
   const r = recovered.submit(writer("recovered"));
@@ -246,6 +252,10 @@ assert.throws(() => jobIdentity({ goal: "x", scope, sourceTree: "HEAD", role: "i
   assert.equal(invalidReconcile.job(uncertainJob.identity).state, "uncertain");
   assert.equal(invalidReconcile.metrics().creditsSpent, 0);
   invalidReconcile.reconcile(uncertainJob.identity, { observed: "completed", usage: { credits: 0.25 } });
+  const invalidCapacity = createScheduler({ capacity: { ...capacity(), executorSlots: 0, globalCredits: 0 }, now });
+  invalidCapacity.submit(writer("invalid-capacity"));
+  assert.throws(() => invalidCapacity.setCapacity({ executorSlots: Number.NaN, globalCredits: Number.NaN }), /finite and non-negative/);
+  assert.equal(invalidCapacity.next().job, null, "invalid capacity updates cannot create launch authority");
   // A reservation cannot be launched after close.
   const closing = createScheduler({ capacity: capacity(), now });
   closing.submit(writer("late-launch"));

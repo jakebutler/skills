@@ -10,6 +10,20 @@ const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex"
 const WINDOW_MS = 60_000;
 export const JOB_STATES = Object.freeze(["queued", "reserved", "running", "succeeded", "failed", "parked", "uncertain", "cancelled"]);
 const ESTIMATE_FIELDS = ["tokens", "outputTokens", "reasoningTokens", "credits"];
+const CAPACITY_FIELDS = ["executorSlots", "reviewReservedSlots", "buildSlots", "globalCredits"];
+
+function validateCapacityScalars(capacity, { requireAll = false } = {}) {
+  for (const field of CAPACITY_FIELDS) {
+    if ((requireAll || Object.hasOwn(capacity ?? {}, field)) && !(Number.isFinite(capacity?.[field]) && capacity[field] >= 0)) {
+      throw new Error(`capacity ${field} must be finite and non-negative`);
+    }
+  }
+  for (const [modelId, model] of Object.entries(capacity?.models ?? {})) {
+    for (const field of ["rpm", "tpm"]) {
+      if (Object.hasOwn(model, field) && !(Number.isFinite(model[field]) && model[field] >= 0)) throw new Error(`capacity for ${modelId} ${field} must be finite and non-negative`);
+    }
+  }
+}
 
 function stable(value) {
   return JSON.stringify(value, (key, item) => (item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item));
@@ -25,6 +39,10 @@ export function jobIdentity({ goal, scope, sourceTree, role }) {
 const worstCaseTokens = (estimate) => (estimate.tokens ?? 0) + (estimate.outputTokens ?? 0) + (estimate.reasoningTokens ?? 0);
 
 export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60_000, maxAttempts: 3 }, agingMs = 30_000, maxAgeBoost = 5, now = () => Date.now() }) {
+  validateCapacityScalars(capacity, { requireAll: true });
+  for (const [modelId, model] of Object.entries(capacity.models ?? {})) {
+    if (!Number.isFinite(model?.rpm) || !Number.isFinite(model?.tpm) || model.rpm < 0 || model.tpm < 0) throw new Error(`capacity for ${modelId} needs finite non-negative rpm and tpm`);
+  }
   let limits = structuredClone(capacity);
   const jobs = new Map();
   const starts = []; // { at, modelId, tokens }
@@ -222,7 +240,10 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   // An executor disappeared mid-run: its job's effects are unknown, and the slot is gone.
   function executorLost(identity) {
     const job = get(identity, "running");
+    const record = { identity, outcome: "uncertain", role: job.role, queueDelayMs: job.queueDelayMs, tokens: null, at: now() };
     job.state = "uncertain";
+    job.pendingRecord = record;
+    finished.push(record);
     limits = { ...limits, executorSlots: Math.max(0, limits.executorSlots - 1) };
     return { state: job.state, executorSlots: limits.executorSlots };
   }
@@ -230,10 +251,11 @@ export function createScheduler({ capacity, backoff = { baseMs: 2_000, maxMs: 60
   // Live capacity changed (headers, inventory). A reduction only slows new starts;
   // growth never adds authority beyond each task's own envelope and permits.
   function setCapacity(partial) {
+    validateCapacityScalars(partial);
     const models = { ...limits.models };
     for (const [modelId, update] of Object.entries(partial.models ?? {})) {
       const merged = { ...models[modelId], ...update };
-      if (!Number.isFinite(merged.rpm) || !Number.isFinite(merged.tpm)) throw new Error(`capacity for ${modelId} needs both rpm and tpm`);
+      if (!Number.isFinite(merged.rpm) || !Number.isFinite(merged.tpm) || merged.rpm < 0 || merged.tpm < 0) throw new Error(`capacity for ${modelId} needs both rpm and tpm to be finite and non-negative`);
       models[modelId] = merged;
     }
     limits = { ...limits, ...structuredClone(partial), models };
