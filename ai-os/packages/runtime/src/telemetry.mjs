@@ -82,8 +82,8 @@ const DETAIL_ENUMS = Object.freeze({
 });
 const DETAIL_ID_KEYS = new Set(["candidateId", "permitId", "settlementId"]);
 const SAFE_DETAIL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const SAFE_CONFLICT_PATH = /^event\.(?:schemaVersion|eventId|dedupKey|at|policyVersion|sessionId|taskId|attemptId|kind|purpose|funding|resourceCategory|outcome|scope|scope\.(?:projectId|audience|lab|lab\.(?:campaign|arm|trial))|source\.(?:kind|name|version)|request\.(?:host|provider|model|family|inferenceId)|usageRequested\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|usageReturned\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|cost\.(?:credits|cashEquivalentUsd|actualCashUsd)|time\.(?:latencyMs|queueDelayMs|humanEvalMinutes|overheadMs)|details\.(?:acceptedChange|attemptKind|candidateId|checksPassed|checksTotal|contextOmission|criticalContextOmission|failureClass|findingsCount|falsePositiveFindings|confirmedFindings|intervention|modelFamily|outcomeClass|permitId|rework|reviewDisposition|role|severeDefect|settlementId|status)|duplicateReports|reportedSources)$/;
-const TELEMETRY_OUTCOMES = new Set(["success", "succeeded", "passed", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "partial", "truncated", "results", "no-results"]);
+const SAFE_CONFLICT_PATH = /^event\.(?:schemaVersion|eventId|dedupKey|at|policyVersion|sessionId|taskId|attemptId|kind|purpose|funding|resourceCategory|outcome|scope|scope\.(?:projectId|audience|lab|lab\.(?:campaign|arm|trial))|source\.(?:kind|name|version)|request\.(?:host|provider|model|family|inferenceId)|usageRequested\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|usageReturned\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|cost\.(?:credits|cashEquivalentUsd|actualCashUsd)|time\.(?:latencyMs|queueDelayMs|humanEvalMinutes|overheadMs)|details\.(?:acceptedChange|attemptKind|candidateId|checksPassed|checksTotal|contextOmission|criticalContextOmission|failureClass|findingsCount|falsePositiveFindings|confirmedFindings|intervention|modelFamily|outcomeClass|permitId|rework|reviewDisposition|role|severeDefect|severity|settlementId|status)|duplicateReports|reportedSources)$/;
+const TELEMETRY_OUTCOMES = new Set(["success", "succeeded", "passed", "accepted", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "partial", "truncated", "results", "no-results"]);
 const KIND_PRIORITY = Object.freeze({
   unknown: 0,
   "provider-observation": 1,
@@ -261,6 +261,8 @@ function mergeEvent(left, right) {
   merged.kind = canonicalKind(left.kind, right.kind);
   const hostAttempt = [left, right].find((event) => event.kind === "attempt");
   if (hostAttempt?.outcome !== null && hostAttempt?.outcome !== undefined) merged.outcome = hostAttempt.outcome;
+  const severities = [left.details.severity, right.details.severity].filter((severity) => ["P0", "P1", "P2", "P3"].includes(severity));
+  if (severities.length) merged.details.severity = severities.sort((a, b) => ["P0", "P1", "P2", "P3"].indexOf(a) - ["P0", "P1", "P2", "P3"].indexOf(b))[0];
   merged.duplicateReports = (left.duplicateReports ?? 0) + 1 + (right.duplicateReports ?? 0);
   merged.reportedSources = [...new Map([...left.reportedSources, ...right.reportedSources].map((item) => [`${item.kind}:${item.name}:${item.version}`, item])).values()];
   const allConflicts = [...new Set([...(left.integrity?.conflicts ?? []), ...(right.integrity?.conflicts ?? []), ...conflicts])];
@@ -367,7 +369,9 @@ export function buildTelemetryReport(input) {
     const key = event.attemptId ?? event.details.permitId ?? null;
     if (key && event.outcome) settlementOutcomes.set(key, event.outcome);
   }
-  const attemptOutcome = (event) => event.outcome ?? settlementOutcomes.get(event.attemptId ?? event.details.permitId ?? null) ?? null;
+  const attemptOutcome = (event) => settlementOutcomes.has(event.attemptId ?? event.details.permitId ?? null)
+    ? settlementOutcomes.get(event.attemptId ?? event.details.permitId ?? null)
+    : event.outcome ?? null;
   const taskEvents = progressEvents.filter((event) => event.kind === "task");
   const reviewEvents = progressEvents.filter((event) => event.kind === "review");
   const acceptedChanges = countKnown(progressEvents, (event) => event.details.acceptedChange === true || (event.kind === "change" && ["accepted", "succeeded", "success"].includes(event.outcome)));

@@ -75,10 +75,18 @@ assert.deepEqual(lifecycle.events().map((event) => event.kind), ["reservation", 
 assert.equal(lifecycle.report().reconciliation.reconciled, true);
 
 const providerOutcome = createTelemetryLedger();
-providerOutcome.emit({ kind: "provider-observation", inferenceId: "outcome-1", outcome: "success" });
-providerOutcome.emit({ kind: "attempt", inferenceId: "outcome-1", outcome: "failure" });
-assert.equal(providerOutcome.events()[0].outcome, "failure");
+providerOutcome.emit({ kind: "provider-observation", inferenceId: "outcome-1", attemptId: "outcome-attempt", outcome: "success" });
+providerOutcome.emit({ kind: "attempt", inferenceId: "outcome-1", attemptId: "outcome-attempt", outcome: "success" });
+providerOutcome.emit({ kind: "settlement", inferenceId: "outcome-1", attemptId: "outcome-attempt", outcome: "failure" });
+assert.equal(providerOutcome.events().find((event) => event.kind === "settlement").outcome, "failure");
 assert.equal(providerOutcome.report().attempts.failed, 1);
+
+const defectSeverity = createTelemetryLedger();
+defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
+defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
+assert.equal(defectSeverity.report().evidence.events[0].details.severity, "P0");
+assert.equal(defectSeverity.report().severeDefects, 1);
+assert.equal(buildTelemetryReport([{ kind: "change", outcome: "accepted" }]).attempts.acceptedChanges, 1);
 
 // A report rebuilt from an already-deduplicated ledger retains source and
 // integrity evidence rather than normalizing it away.
