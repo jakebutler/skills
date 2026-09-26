@@ -82,6 +82,7 @@ const DETAIL_ENUMS = Object.freeze({
 });
 const DETAIL_ID_KEYS = new Set(["candidateId", "permitId", "settlementId"]);
 const SAFE_DETAIL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const REDACTED_DETAIL_ID = /^_invalid:[a-f0-9]{32}$/;
 const SAFE_CONFLICT_PATH = /^event\.(?:schemaVersion|eventId|dedupKey|at|policyVersion|sessionId|taskId|attemptId|kind|purpose|funding|resourceCategory|outcome|scope|scope\.(?:projectId|audience|lab|lab\.(?:campaign|arm|trial))|source\.(?:kind|name|version)|request\.(?:host|provider|model|family|inferenceId)|usageRequested\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|usageReturned\.(?:inputTokens|outputTokens|reasoningTokens|totalTokens)|cost\.(?:credits|cashEquivalentUsd|actualCashUsd)|time\.(?:latencyMs|queueDelayMs|humanEvalMinutes|overheadMs)|details\.(?:acceptedChange|attemptKind|candidateId|checksPassed|checksTotal|contextOmission|criticalContextOmission|failureClass|findingsCount|falsePositiveFindings|confirmedFindings|intervention|modelFamily|outcomeClass|permitId|rework|reviewDisposition|role|severeDefect|severity|settlementId|status)|duplicateReports|reportedSources)$/;
 const TELEMETRY_OUTCOMES = new Set(["success", "succeeded", "passed", "accepted", "failure", "failed", "uncertain", "overloaded", "not-run", "not-started", "partial", "truncated", "results", "no-results"]);
 const KIND_PRIORITY = Object.freeze({
@@ -154,7 +155,7 @@ function redactDetails(details) {
     if (DETAIL_BOOLEAN_KEYS.has(key) && typeof value === "boolean") output[key] = value;
     else if (DETAIL_NUMERIC_KEYS.has(key) && Number.isFinite(value)) output[key] = value;
     else if (DETAIL_ENUMS[key]?.includes(value)) output[key] = value;
-    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string") output[key] = SAFE_DETAIL_ID.test(value) ? value : `_invalid:${digest(`${key}:${value}`).slice(0, 32)}`;
+    else if (DETAIL_ID_KEYS.has(key) && typeof value === "string") output[key] = SAFE_DETAIL_ID.test(value) || REDACTED_DETAIL_ID.test(value) ? value : `_invalid:${digest(`${key}:${value}`).slice(0, 32)}`;
   }
   return output;
 }
@@ -212,7 +213,12 @@ export function normalizeTelemetryEvent(input, { now = () => Date.now(), source 
     settlementId: details.settlementId ?? null,
   };
   const inferenceDedupKind = ["provider-observation", "attempt"].includes(kind) ? "attempt" : kind;
-  const lifecycleIdentity = [inferenceId, inferenceDedupKind, details.permitId ?? null];
+  // Reservations and settlements are distinct lifecycle records even when an
+  // inference is retried under another permit. Provider observations and host
+  // attempts intentionally share the inference identity so the provider can
+  // complete an attempt that did not report the permit.
+  const lifecyclePermit = ["reservation", "settlement"].includes(kind) ? details.permitId ?? null : null;
+  const lifecycleIdentity = [inferenceId, inferenceDedupKind, lifecyclePermit];
   const dedupKey = safeId(value.dedupKey)
     ?? (inferenceId ? `inference:${digest(JSON.stringify(lifecycleIdentity))}` : `event:${digest(JSON.stringify(stable(stableIdentity)))}`);
   const eventId = safeId(value.eventId) ?? digest(`event-id:${dedupKey}:${normalizedSource.name}:${value.at ?? "unknown"}`);

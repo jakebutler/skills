@@ -163,6 +163,19 @@ const markerReport = invalidMarkerCollision.report();
 assert.equal(markerReport.reconciliation.reservations, 2, "invalid redaction markers cannot collide with valid permit IDs");
 assert.equal(markerReport.reconciliation.reconciled, false);
 
+const providerCompletesHostAttempt = createTelemetryLedger();
+providerCompletesHostAttempt.emit({ kind: "provider-observation", inferenceId: "inference-provider", outcome: "success" });
+providerCompletesHostAttempt.emit({ kind: "attempt", inferenceId: "inference-provider", details: { permitId: "permit-provider" } });
+const providerAttemptReport = providerCompletesHostAttempt.report();
+assert.equal(providerAttemptReport.eventCount, 1, "provider and host attempt observations retain one lifecycle record");
+assert.equal(providerAttemptReport.attempts.succeeded, 1, "provider outcome survives host permit metadata");
+
+const invalidReingest = createTelemetryLedger();
+invalidReingest.emit({ kind: "reservation", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" } });
+const redactedReservation = invalidReingest.snapshot().events[0];
+const reingestedReport = buildTelemetryReport({ events: [redactedReservation, { kind: "settlement", sessionId: "session-reingest", taskId: "task-reingest", attemptId: "attempt-reingest", details: { permitId: "bad permit!" }, outcome: "success" }] });
+assert.equal(reingestedReport.reconciliation.reconciled, true, "redacted IDs remain stable when a snapshot is re-ingested");
+
 const defectSeverity = createTelemetryLedger();
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P3" } });
 defectSeverity.emit({ kind: "defect", dedupKey: "defect-1", details: { severity: "P0" } });
