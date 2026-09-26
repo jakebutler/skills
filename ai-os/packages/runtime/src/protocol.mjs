@@ -10,7 +10,14 @@ export function checkCompatibility(
   backend,
   client = { protocolVersion: CLIENT_PROTOCOL_VERSION, supportedBackendApi: SUPPORTED_BACKEND_API },
 ) {
-  if (!backend || !Number.isInteger(backend.apiVersion) || !backend.supportedClientProtocols) {
+  const range = backend?.supportedClientProtocols;
+  if (
+    !backend ||
+    !Number.isInteger(backend.apiVersion) ||
+    !Number.isInteger(range?.min) ||
+    !Number.isInteger(range?.max) ||
+    range.min > range.max
+  ) {
     return {
       ok: false,
       code: "backend-contract-unknown",

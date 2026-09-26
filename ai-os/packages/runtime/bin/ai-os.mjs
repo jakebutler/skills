@@ -1,5 +1,9 @@
 #!/usr/bin/env node
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildIdentity, packageInfo, readBinding, verifyBinding, CLIENT_PROTOCOL_VERSION } from "../src/index.mjs";
+
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function main(argv) {
   const [command, subcommand] = argv;
@@ -9,7 +13,7 @@ function main(argv) {
     return 0;
   }
   if (command === "binding" && subcommand === "verify") {
-    const result = verifyBinding(readBinding(process.cwd()), buildIdentity());
+    const result = verifyBinding(readBinding(process.cwd()), buildIdentity(), { installedRoot: packageRoot });
     console.log(JSON.stringify(result, null, 2));
     return result.ok ? 0 : 1;
   }

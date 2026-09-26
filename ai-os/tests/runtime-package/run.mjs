@@ -28,6 +28,13 @@ assert.equal(checkCompatibility(backendContract, client(2)).code, "backend-too-o
 assert.match(checkCompatibility(backendContract, client(2)).action, /Never reset shared data/);
 assert.equal(checkCompatibility({ ...backendContract, apiVersion: 2 }).code, "backend-api-unsupported");
 assert.equal(checkCompatibility(undefined).code, "backend-contract-unknown");
+for (const range of [{}, { min: 1 }, { max: 1 }, { min: "1", max: 1 }, { min: 2, max: 1 }]) {
+  assert.equal(
+    checkCompatibility({ ...backendContract, supportedClientProtocols: range }).code,
+    "backend-contract-unknown",
+    `incomplete range ${JSON.stringify(range)} must not be compatible`,
+  );
+}
 const widenedBackend = { ...backendContract, apiVersion: 1, supportedClientProtocols: { min: 1, max: 2 } };
 assert.equal(checkCompatibility(widenedBackend).ok, true, "a backend that also accepts newer clients still serves protocol 1");
 
@@ -80,6 +87,11 @@ try {
   assert.throws(() => bindProject(consumer, { ...bindOptions, projectId: "renamed" }), /explicit identity migration/);
   assert.throws(() => bindProject(consumer, { ...bindOptions, pin: { ...pin, dirty: true }, allowDirty: false }), /uncommitted build/);
   assert.throws(() => bindProject(consumer, { ...bindOptions, pin: { ...pin, artifact: "/Users/me/x.tgz" } }), /portable artifact/);
+  assert.throws(
+    () => bindProject(consumer, { ...bindOptions, pin: { ...pin, projectId: "smuggled-rename" } }),
+    /pin\.projectId is not a pin field/,
+  );
+  assert.equal(readBinding(consumer).projectId, "lab-consumer-fixture");
 
   // Install the exact artifact offline, then verify from inside the consumer.
   execFileSync("npm", ["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts", artifactPath], {
@@ -103,11 +115,34 @@ try {
   const unbound = spawnSync(process.execPath, [cli, "binding", "verify"], { cwd: temp, encoding: "utf8" });
   assert.equal(unbound.status, 1);
 
+  // Installed bytes are verified against the product-owned pin, not the shipped identity file.
+  const installedSource = path.join(consumer, "node_modules/@corvo/ai-os-runtime/src/protocol.mjs");
+  const original = fs.readFileSync(installedSource, "utf8");
+  fs.writeFileSync(installedSource, `${original}\n// locally patched\n`);
+  const patched = spawnSync(process.execPath, [cli, "binding", "verify"], { cwd: consumer, encoding: "utf8" });
+  assert.equal(patched.status, 1);
+  assert.match(patched.stdout, /filesDigest/);
+  fs.writeFileSync(installedSource, original);
+  assert.equal(spawnSync(process.execPath, [cli, "binding", "verify"], { cwd: consumer, encoding: "utf8" }).status, 0);
+
   // Evidence is tied to exact source/artifact identity.
   const evidence = { sourceTree: pin.sourceTree, integrity: pin.integrity, protocolVersion: pin.protocolVersion };
   assert.equal(evidenceIsCurrent(evidence, pin), true);
   assert.equal(evidenceIsCurrent(evidence, { ...pin, integrity: "sha512-other" }), false);
   assert.equal(evidenceIsCurrent(evidence, { ...pin, sourceTree: "0".repeat(40) }), false);
+  assert.equal(evidenceIsCurrent(null, null), false);
+  assert.equal(evidenceIsCurrent({}, {}), false);
+  assert.equal(evidenceIsCurrent(evidence, {}), false);
+
+  // Packing into an output directory inside the workspace does not make the next pack dirty.
+  const insideOut = path.join(workspace, "tests/runtime-package", `.pack-out-${process.pid}`);
+  try {
+    const first = packRuntime({ outDir: insideOut, allowDirty: true });
+    const second = packRuntime({ outDir: insideOut, allowDirty: true });
+    assert.equal(second.pin.dirty, first.pin.dirty, "generated artifacts are not source changes");
+  } finally {
+    fs.rmSync(insideOut, { recursive: true, force: true });
+  }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

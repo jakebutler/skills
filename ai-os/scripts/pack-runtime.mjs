@@ -5,7 +5,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { artifactIntegrity } from "../packages/runtime/src/binding.mjs";
+import os from "node:os";
+import { artifactIntegrity, installedFilesDigest } from "../packages/runtime/src/binding.mjs";
 import { CLIENT_PROTOCOL_VERSION, CONFIG_SCHEMA_VERSION } from "../packages/runtime/src/protocol.mjs";
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -13,7 +14,11 @@ const packageDir = path.join(workspace, "packages/runtime");
 const git = (...args) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
 
 export function packRuntime({ outDir, allowDirty = false }) {
-  const dirty = git("status", "--porcelain", "--", ".").length > 0;
+  const outRelative = path.relative(workspace, path.resolve(outDir));
+  const excludeOut = outRelative && !outRelative.startsWith("..") && !path.isAbsolute(outRelative)
+    ? [`:(exclude)${outRelative.split(path.sep).join("/")}`]
+    : [];
+  const dirty = git("status", "--porcelain", "--", ".", ...excludeOut).length > 0;
   if (dirty && !allowDirty) {
     throw new Error("workspace has uncommitted changes; commit first or pass --allow-dirty for a non-release build");
   }
@@ -42,11 +47,20 @@ export function packRuntime({ outDir, allowDirty = false }) {
     fs.rmSync(identityPath, { force: true });
   }
   const artifactPath = path.join(outDir, packed.filename);
+  const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-runtime-pack-"));
+  let filesDigest;
+  try {
+    execFileSync("tar", ["-xzf", artifactPath, "-C", extractDir]);
+    filesDigest = installedFilesDigest(path.join(extractDir, "package"));
+  } finally {
+    fs.rmSync(extractDir, { recursive: true, force: true });
+  }
   const pin = {
     package: identity.package,
     version: identity.version,
     artifact: packed.filename,
     integrity: artifactIntegrity(artifactPath),
+    filesDigest,
     sourceCommit: identity.sourceCommit,
     sourceTree: identity.sourceTree,
     dirty,
