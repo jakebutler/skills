@@ -131,6 +131,9 @@ try {
     assert.deepEqual(report.candidate.changedFiles, ["src/slugify.mjs"]);
     assert.equal(report.reviews.at(-1).status, "no-findings");
     assert.equal(report.readiness.ready, true);
+    assert.ok(report.telemetry.eventCount >= 6);
+    assert.equal(report.telemetry.reconciliation.reconciled, true);
+    assert.ok(report.checkpoint.telemetry.events.length >= 6);
     // The shared checkpoint names exactly the reviewed candidate.
     assert.equal(report.checkpoint.source.patchHash, report.candidate.patchHash);
     const events = await state.events(report.sharedTaskId);

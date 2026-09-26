@@ -6,6 +6,7 @@ import path from "node:path";
 import { buildCheckpoint, persistCheckpoint } from "./lifecycle.mjs";
 import { checkCoordinator, checkDelegatedRoute, currentCoordinator, recordAuthor, relevantFamilies, reserveReviewerFamily } from "./policy.mjs";
 import { buildReviewPacket, freezeCandidate, readiness, runReview } from "./review.mjs";
+import { createTelemetryLedger } from "./telemetry.mjs";
 import { prepareWorkspace, runWorker } from "./worker.mjs";
 
 // M1: one complete bounded feature loop with advanced components disabled.
@@ -43,9 +44,13 @@ export async function runFeatureLoop({
   maxRepairs = 1,
   root,
   localCheckpointDir = null, // default: a private per-run directory, created only if needed
+  telemetry = null,
   now = () => Date.now(),
 }) {
   const report = { taskId: task.id, attempts: [], reviews: [], blockers: [], status: "blocked" };
+  const telemetryLedger = telemetry ?? createTelemetryLedger({ now });
+  const telemetrySource = { kind: "runtime", name: "feature-loop", version: "s13" };
+  const telemetryPolicyVersion = sha256(JSON.stringify(policy));
   let candidate = null;
   let lastChecks = null;
   const block = (reason) => {
@@ -53,6 +58,40 @@ export async function runFeatureLoop({
     return report;
   };
   const epoch = () => currentCoordinator(provenance)?.epoch;
+  const purposeFor = (route, role) => role === "review"
+    ? (route.purpose === "evaluator" ? "advanced-evaluation" : "review")
+    : route.purpose === "construction"
+      ? "construction"
+      : route.purpose === "produced-app-runtime"
+        ? "produced-app-runtime"
+        : route.purpose === "evaluator"
+          ? "advanced-evaluation"
+          : "downstream";
+  const fundingFor = (route) => route.purpose === "construction"
+    ? "construction-subscription"
+    : route.purpose === "produced-app-runtime"
+      ? "produced-app"
+      : route.purpose === "evaluator"
+        ? "grader"
+        : "downstream-credits";
+  const resourceCategoryFor = (route, role) => role === "review" || route.purpose === "evaluator"
+    ? "advanced-evaluation"
+    : route.purpose === "construction"
+      ? "construction-subscription"
+      : route.purpose === "produced-app-runtime"
+        ? "produced-app-runtime"
+        : "downstream-credits";
+  const usageReturned = (usage) => ({
+    inputTokens: Number.isFinite(usage?.input) ? usage.input : usage?.inputTokens,
+    outputTokens: Number.isFinite(usage?.output) ? usage.output : usage?.outputTokens,
+    reasoningTokens: usage?.reasoningTokens,
+    totalTokens: usage?.totalTokens,
+  });
+  const costReturned = (usage) => ({
+    credits: usage?.credits,
+    cashEquivalentUsd: usage?.cashEquivalentUsd,
+    actualCashUsd: usage?.actualCashUsd,
+  });
 
   // 0. The coordinator itself must satisfy the selected profile.
   const coordinator = currentCoordinator(provenance);
@@ -87,15 +126,51 @@ export async function runFeatureLoop({
     }
     const abort = new AbortController();
     session.register({ attemptId, permitId: permit.id, routeId: route.id, deadline: now() + (estimate.wallMs ?? packet.limits.wallMs), leaseExpiresAt: now() + (estimate.wallMs ?? packet.limits.wallMs), cancel: () => abort.abort() });
+    const telemetryBase = {
+      source: telemetrySource,
+      policyVersion: telemetryPolicyVersion,
+      sessionId: currentCoordinator(provenance)?.identity.sessionId ?? null,
+      taskId: task.id,
+      attemptId,
+      purpose: purposeFor(route, role),
+      funding: fundingFor(route),
+      resourceCategory: resourceCategoryFor(route, role),
+      request: { host: route.host, provider: route.provider, model: route.identity.observedModel, family: route.identity.family },
+      details: { permitId: permit.id, attemptKind: kind, role },
+    };
+    telemetryLedger.emit({ ...telemetryBase, kind: "reservation", dedupKey: `reservation:${permit.id}`, cost: { credits: estimate.credits } });
     const started = session.start(attemptId);
-    if (!started.ok) return { denied: `${role} not started: ${started.reason}` };
+    if (!started.ok) {
+      telemetryLedger.emit({ ...telemetryBase, kind: "settlement", dedupKey: `settlement:${permit.id}`, outcome: "not-run", details: { ...telemetryBase.details, status: "not-started" } });
+      return { denied: `${role} not started: ${started.reason}` };
+    }
+    const startedAt = now();
+    telemetryLedger.emit({ ...telemetryBase, kind: "attempt", dedupKey: `attempt:${permit.id}`, at: startedAt, usageRequested: { totalTokens: estimate.tokens }, cost: { credits: estimate.credits } });
     const value = await work(abort.signal);
     const status = session.attempts().find((item) => item.attemptId === attemptId)?.status;
     const interrupted = !["running", "draining"].includes(status);
-    return { value, permitId: permit.id, attemptId, interrupted, status };
+    return { value, permitId: permit.id, attemptId, interrupted, status, startedAt, role, route, estimate };
   }
   const settle = (run, outcome, usage) => {
     if (!run.interrupted) session.finish(run.attemptId, { outcome, usage });
+    telemetryLedger.emit({
+      source: telemetrySource,
+      policyVersion: telemetryPolicyVersion,
+      sessionId: currentCoordinator(provenance)?.identity.sessionId ?? null,
+      taskId: task.id,
+      attemptId: run.attemptId,
+      kind: "settlement",
+      dedupKey: `settlement:${run.permitId}`,
+      purpose: purposeFor(run.route, run.role),
+      funding: fundingFor(run.route),
+      resourceCategory: resourceCategoryFor(run.route, run.role),
+      request: { host: run.route.host, provider: run.route.provider, model: run.route.identity.observedModel, family: run.route.identity.family },
+      usageReturned: usageReturned(usage),
+      cost: costReturned(usage),
+      time: { latencyMs: Number.isFinite(run.startedAt) ? Math.max(0, now() - run.startedAt) : null },
+      outcome,
+      details: { permitId: run.permitId, settlementId: run.permitId, role: run.role, status: outcome },
+    });
   };
 
   // 2. Shared task state (before any delegated call, so permits fence on it).
@@ -257,6 +332,7 @@ export async function runFeatureLoop({
       // A check that timed out or could not start has no exit code; record it as -1.
       checks: (lastChecks ?? []).map(({ command, exitCode, timedOut }) => ({ command, exitCode: Number.isInteger(exitCode) ? exitCode : -1, ...(timedOut ? { timedOut } : {}) })),
       usage: dispatcher.usage(),
+      telemetry: telemetryLedger.snapshot(),
       reservations: [{ kind: "reviewer-family", value: provenance.reservedReviewerFamily ?? null }],
       attempts: finalReport.attempts,
       outstandingProcesses: [],
@@ -268,6 +344,7 @@ export async function runFeatureLoop({
   }
 
   async function finish(finalReport) {
+    finalReport.telemetry = telemetryLedger.report();
     let checkpoint = checkpointFor(finalReport);
     if (report.sharedTaskId) {
       const body = JSON.stringify(checkpoint);

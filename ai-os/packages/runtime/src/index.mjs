@@ -26,6 +26,7 @@ export * from "./skills.mjs";
 export * from "./worker.mjs";
 export * from "./review.mjs";
 export * from "./scheduler.mjs";
+export * from "./telemetry.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  buildTelemetryReport,
+  createTelemetryLedger,
+  NON_PROGRESS_KINDS,
+  normalizeTelemetryEvent,
+  parseTelemetryInput,
+  renderTelemetryReport,
+  TELEMETRY_FUNDING,
+  TELEMETRY_PURPOSES,
+  TELEMETRY_RESOURCE_CATEGORIES,
+  TELEMETRY_SCHEMA_VERSION,
+} from "../../packages/runtime/src/index.mjs";
+
+assert.equal(TELEMETRY_SCHEMA_VERSION, 1);
+assert.ok(TELEMETRY_PURPOSES.includes("human-evaluation"));
+assert.ok(TELEMETRY_FUNDING.includes("downstream-credits"));
+assert.ok(TELEMETRY_RESOURCE_CATEGORIES.includes("actual-cash"));
+assert.deepEqual([...NON_PROGRESS_KINDS], ["heartbeat", "generated-doc"]);
+
+const ledger = createTelemetryLedger({ now: () => 100, source: { kind: "test", name: "fixture", version: "1" }, policyVersion: "policy-1" });
+ledger.emit({
+  kind: "attempt",
+  inferenceId: "inference-1",
+  sessionId: "session-1",
+  taskId: "task-1",
+  attemptId: "attempt-1",
+  at: 0,
+  purpose: "participant",
+  funding: "downstream-credits",
+  resourceCategory: "downstream-credits",
+  request: { host: "host", model: "model" },
+  usageRequested: { totalTokens: 100 },
+  usageReturned: {},
+  cost: { credits: 1 },
+  details: { acceptedChange: true, prompt: "private prompt", transcript: "private transcript", humanGrade: 5 },
+});
+ledger.emit({
+  kind: "provider-observation",
+  inferenceId: "inference-1",
+  at: 3_600_000,
+  source: { kind: "provider", name: "provider", version: "2" },
+  usageRequested: { totalTokens: 100 },
+  usageReturned: { totalTokens: 42 },
+  cost: {},
+});
+const deduped = ledger.events();
+assert.equal(deduped.length, 1, "host and provider observations of one inference are one event");
+assert.equal(deduped[0].duplicateReports, 1);
+assert.equal(deduped[0].usageReturned.totalTokens, 42);
+assert.equal(deduped[0].cost.cashEquivalentUsd, null, "unknown cost stays null, not zero");
+assert.doesNotMatch(JSON.stringify(deduped[0]), /private prompt|private transcript|humanGrade/);
+assert.equal(deduped[0].source.name, "fixture", "the first source remains authoritative while reports are retained");
+assert.equal(deduped[0].reportedSources.length, 2);
+
+ledger.ingest([
+  { kind: "reservation", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 0, resourceCategory: "downstream-credits", cost: { credits: 1 } },
+  { kind: "settlement", attemptId: "attempt-1", details: { permitId: "permit-1" }, at: 3_600_000, resourceCategory: "actual-cash", cost: { actualCashUsd: 0.25 } },
+  { kind: "task", taskId: "task-1", at: 0, outcome: "succeeded", resourceCategory: "produced-app-runtime" },
+  { kind: "review", taskId: "task-1", at: 3_600_000, details: { findingsCount: 2, confirmedFindings: 1, falsePositiveFindings: 1 }, resourceCategory: "advanced-evaluation" },
+  { kind: "heartbeat", taskId: "task-1", at: 1, details: { acceptedChange: true } },
+]);
+const report = ledger.report();
+assert.equal(report.reconciliation.reconciled, true);
+assert.equal(report.reconciliation.reservations, 1);
+assert.equal(report.reconciliation.settlements, 1);
+assert.equal(report.taskSuccess.succeeded, 1);
+assert.equal(report.reviews.precision, 0.5);
+assert.equal(report.reviews.perAcceptedChange, 1);
+assert.equal(report.ignoredNonProgressEvents, 1);
+assert.equal(report.attempts.acceptedChangesPerHour.value, 1);
+assert.equal(report.cost.cashEquivalentUsd.total, null);
+assert.equal(report.cost.actualCashUsd.total, 0.25);
+assert.equal(report.resourceTotals["actual-cash"].cost.actualCashUsd.total, 0.25);
+assert.equal(report.resourceTotals["downstream-credits"].cost.credits.total, 2, "reservation and attempt estimates remain visible as separate events");
+assert.equal(report.evidence.redaction, "allowlist-details-v1");
+
+const normalized = normalizeTelemetryEvent({ kind: "attempt", at: 7, usageRequested: { totalTokens: "not-a-number" } });
+assert.equal(normalized.usageRequested.totalTokens, null);
+assert.equal(normalized.source.version, "unknown");
+assert.equal(normalized.policyVersion, "unknown");
+
+const json = renderTelemetryReport(report, "json");
+const markdown = renderTelemetryReport(report, "markdown");
+const html = renderTelemetryReport(report, "html");
+assert.match(json, /ai-os-telemetry-report-v1/);
+assert.match(markdown, /Accepted changes\/hour/);
+assert.match(html, /<table>/);
+assert.match(html, /&lt;|AI OS telemetry report/);
+assert.throws(() => renderTelemetryReport(report, "csv"), /unknown telemetry format/);
+assert.deepEqual(parseTelemetryInput(json).format, "ai-os-telemetry-report-v1");
+assert.equal(parseTelemetryInput('{"kind":"attempt"}\n{"kind":"review"}').events.length, 2);
+
+const cliInput = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-telemetry-cli-")), "events.jsonl");
+fs.writeFileSync(cliInput, '{"kind":"attempt","at":1,"outcome":"success"}\n');
+const cli = path.resolve(import.meta.dirname, "../../packages/runtime/bin/ai-os.mjs");
+const cliOutput = execFileSync(process.execPath, [cli, "telemetry", "report", "--input", cliInput, "--format", "markdown"], { encoding: "utf8" });
+assert.match(cliOutput, /AI OS telemetry report/);
+
+const direct = buildTelemetryReport(ledger.events());
+assert.equal(direct.eventCount, report.eventCount);
+assert.equal(buildTelemetryReport(ledger).eventCount, report.eventCount);
+
+console.log("telemetry fixtures passed (redacted ledger, reconciliation and report renderers; synthetic data only)");

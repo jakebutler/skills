@@ -5,11 +5,14 @@ import fs from "node:fs";
 import {
   buildIdentity,
   buildInstructionManifest,
+  buildTelemetryReport,
   CLIENT_PROTOCOL_VERSION,
   loadInstructionRegistry,
   measureAutoLoaded,
   packageInfo,
+  parseTelemetryInput,
   readSkillRegistry,
+  renderTelemetryReport,
   selectSkills,
   validateSkillRegistry,
   readBinding,
@@ -34,6 +37,25 @@ function main(argv) {
     const result = verifyBinding(readBinding(process.cwd()), buildIdentity(), { installedRoot: packageRoot });
     console.log(JSON.stringify(result, null, 2));
     return result.ok ? 0 : 1;
+  }
+  if (command === "telemetry" && subcommand === "report") {
+    const args = argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      return index === -1 ? undefined : args[index + 1];
+    };
+    const inputPath = option("--input");
+    const format = option("--format") ?? "json";
+    const outputPath = option("--output");
+    if (!inputPath || !["json", "markdown", "html"].includes(format)) {
+      console.error("usage: ai-os telemetry report --input <events.json|events.jsonl> [--format json|markdown|html] [--output <file>]");
+      return 2;
+    }
+    const report = buildTelemetryReport(parseTelemetryInput(fs.readFileSync(inputPath, "utf8")));
+    const rendered = renderTelemetryReport(report, format);
+    if (outputPath) fs.writeFileSync(outputPath, rendered, { mode: 0o600 });
+    else process.stdout.write(rendered);
+    return 0;
   }
   if (command === "instructions") {
     const args = argv.slice(1);
@@ -96,7 +118,7 @@ function main(argv) {
     console.log(JSON.stringify(manifest, null, 2));
     return manifest.ok ? 0 : 1;
   }
-  console.error("usage: ai-os version | ai-os binding verify | ai-os instructions --task '<json>' [--root AGENTS.md] (--skill-registry <file> --skill-root <dir> | --no-skills)");
+  console.error("usage: ai-os version | ai-os binding verify | ai-os telemetry report --input <file> [--format json|markdown|html] | ai-os instructions --task '<json>' [--root AGENTS.md] (--skill-registry <file> --skill-root <dir> | --no-skills)");
   return 2;
 }
 
