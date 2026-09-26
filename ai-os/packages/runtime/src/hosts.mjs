@@ -67,6 +67,7 @@ export function probeHost(hostId, { run = spawnSync } = {}) {
 }
 
 export function hasCapability(hostId, name, minimumEvidence = "cli-help") {
+  if (!EVIDENCE_LEVELS.includes(minimumEvidence)) throw new Error(`unknown evidence level ${minimumEvidence}`);
   const record = assertSupportedHost(hostId).capabilities[name];
   if (!record || record.status !== "present") return false;
   return EVIDENCE_LEVELS.indexOf(record.evidence) >= EVIDENCE_LEVELS.indexOf(minimumEvidence);

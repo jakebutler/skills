@@ -20,7 +20,9 @@ export function accessRecord(facts = {}) {
   return record;
 }
 
-export function canInvoke(record, { paid = true } = {}) {
+export function canInvoke(rawRecord, { paid = true } = {}) {
+  // Normalize here too: a deserialized or hand-built record must still carry evidence.
+  const record = accessRecord(rawRecord ?? {});
   const required = paid ? ACCESS_FACTS : ACCESS_FACTS.filter((fact) => fact !== "spendAuthorized");
   const missing = required.filter((fact) => record?.[fact]?.value !== true);
   return missing.length === 0

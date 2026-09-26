@@ -13,6 +13,7 @@ import {
   CLIENT_PROTOCOL_VERSION,
   CONFIG_SCHEMA_VERSION,
   evidenceIsCurrent,
+  installedFilesDigest,
   readBinding,
   SUPPORTED_BACKEND_API,
   validatePin,
@@ -113,6 +114,7 @@ try {
   const verified = spawnSync(process.execPath, [cli, "binding", "verify"], { cwd: consumer, encoding: "utf8" });
   assert.equal(verified.status, 0, verified.stdout + verified.stderr);
   assert.equal(JSON.parse(verified.stdout).code, "bound");
+  assert.equal(installedFilesDigest(path.join(consumer, "node_modules/@corvo/ai-os-runtime")), pin.filesDigest);
   assert.deepEqual(verifyBinding(readBinding(consumer), pin, { artifactPath }), { ok: true, code: "bound" });
 
   // Mismatches are explicit.
