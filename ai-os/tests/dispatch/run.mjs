@@ -49,13 +49,13 @@ const glm = makeRoute("glm-5.3");
 const deepseek = makeRoute("deepseek-v4.1-flash");
 const kimi = makeRoute("kimi-k3");
 
-function setup({ limits = TEST_ENVELOPE_LIMITS, envelope, reviewerCandidates = ["moonshot-kimi", "deepseek", "alibaba-qwen"] } = {}) {
+function setup({ limits = TEST_ENVELOPE_LIMITS, envelope, reviewerCandidates = ["moonshot-kimi", "deepseek", "alibaba-qwen"], budget = null } = {}) {
   const provenance = createProvenance("task-1");
   bindCoordinator(provenance, observeIdentity({ host: "codex", sessionId: "s1", observedModel: "gpt-6-sol", provider: "openai", evidenceSource: "host-session-header" }));
   assert.equal(reserveReviewerFamily(provenance, reviewerCandidates, { plannedWriterFamilies: ["zai-glm"] }).family, reviewerCandidates[0]);
   const env = envelope === undefined ? { id: "env-test", funding: "downstream-do", expiresAt: 10_000, limits: { ...limits }, cashFallback: false } : envelope;
   const fence = { generation: 3 };
-  const dispatcher = createDispatcher({ policy, provenance, envelope: env, now, currentGeneration: () => fence.generation });
+  const dispatcher = createDispatcher({ policy, provenance, envelope: env, budget, now, currentGeneration: () => fence.generation });
   const request = (route, extra = {}) => ({ taskId: "task-1", taskGeneration: 3, coordinatorEpoch: 1, role: "implement", route, qualification: QUALIFICATION, estimate: { tokens: 1_000, credits: 0.5 }, ...extra });
   const failedAttempt = (route = glm) => {
     const failed = dispatcher.permit(request(route));
@@ -66,6 +66,19 @@ function setup({ limits = TEST_ENVELOPE_LIMITS, envelope, reviewerCandidates = [
   return { provenance, dispatcher, request, fence, env, failedAttempt };
 }
 const denied = (fn, code) => assert.throws(fn, (error) => error instanceof DispatchDenied && error.code === code);
+
+// Independent task dispatchers may share one approved spend ledger; a new task
+// must not reset aggregate calls or credits back to the envelope limit.
+{
+  const budget = { used: Object.fromEntries(LIMIT_KEYS.map((key) => [key, 0])) };
+  const limits = { ...TEST_ENVELOPE_LIMITS, calls: 1, credits: 0.5 };
+  const first = setup({ limits, budget });
+  first.dispatcher.permit(first.request(glm));
+  const second = setup({ limits, budget });
+  denied(() => second.dispatcher.permit(second.request(glm)), "limit");
+  assert.equal(budget.used.calls, 1);
+  assert.equal(budget.used.credits, 0.5);
+}
 
 // Envelope validation and construction contract.
 assert.deepEqual(validateEnvelope({ id: "e", funding: "downstream-do", expiresAt: 1, limits: TEST_ENVELOPE_LIMITS, cashFallback: false }), []);
@@ -121,12 +134,13 @@ assert.throws(() => createDispatcher({ policy, provenance: createProvenance("t")
 // F04: uncertain completion must be reconciled before any retry; unknown spend stays charged.
 {
   const { dispatcher, request } = setup();
-  const lost = dispatcher.permit(request(glm));
+  const lost = dispatcher.permit(request(glm, { estimate: { tokens: 1_000, credits: 0.5, wallMs: 5_000 } }));
   dispatcher.enter(lost.id);
   assert.equal(dispatcher.selectFallback({ failure: { class: "transport" }, failedPermitId: lost.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "unreconciled", "an entered (timed-out) call blocks fallback");
   denied(() => dispatcher.permit(request(deepseek)), "unreconciled");
-  dispatcher.settle(lost.id, { outcome: "uncertain" });
+  dispatcher.settle(lost.id, { outcome: "uncertain", usage: { wallMs: 700 } });
   assert.equal(dispatcher.usage().credits, 0.5, "unknown spend is not released as zero");
+  assert.equal(dispatcher.usage().wallMs, 700, "drained uncertain attempts retain actual elapsed wall time, not the reservation");
   assert.equal(dispatcher.selectFallback({ failure: { class: "interrupted" }, failedPermitId: lost.id, request: request(glm), candidates: [deepseek], reviewerFamilies: ["moonshot-kimi"] }).code, "unreconciled");
   assert.throws(() => dispatcher.reconcile(lost.id, { observed: "not-rnu" }), /unknown reconciliation outcome/);
   dispatcher.reconcile(lost.id, { observed: "unknown" });

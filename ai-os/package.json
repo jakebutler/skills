@@ -12,6 +12,7 @@
     "skills:validate": "node scripts/skill-registry.mjs validate",
     "pack:runtime": "node scripts/pack-runtime.mjs",
     "m1:preflight": "node scripts/m1-preflight.mjs",
+    "m1:live": "node scripts/run-m1-live.mjs",
     "test:backend": "npm ci --prefix packages/backend --no-audit --no-fund && npm test --prefix packages/backend",
     "test:lab": "npm ci --prefix lab/evaluator-tools --no-audit --no-fund && node tests/lab-fixtures/run.mjs && node tests/m1-categories/run.mjs",
     "build:proof-harness-index": "node scripts/build-proof-harness-invariant-index.mjs",

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { catalogFromListing, qualificationFingerprint, recordQualification, TEST_ENVELOPE_LIMITS } from "../../packages/runtime/src/index.mjs";
+import { catalogFromListing, observeIdentity, qualificationFingerprint, recordQualification, TEST_ENVELOPE_LIMITS } from "../../packages/runtime/src/index.mjs";
 import { m1Preflight } from "../../scripts/m1-preflight.mjs";
+import { durableTaskReceipt, guidanceForTask, persistQuarantinedPartialArtifact, resolveLiveTaskWallMs, selectLiveTasks, stopAfterUncertainEffects } from "../../scripts/run-m1-live.mjs";
 import { startFakeConvex } from "../fixtures/fake-convex-http.mjs";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-preflight-"));
@@ -38,6 +39,8 @@ try {
     AI_OS_COORDINATOR_TOKEN: "c",
     AI_OS_WORKER_TOKEN: "w",
     AI_OS_CONVEX_ALLOW_LOOPBACK: "1",
+    AI_OS_COORDINATOR_MODEL: "gpt-5.6-luna",
+    AI_OS_COORDINATOR_EFFORT: "xhigh",
     AI_OS_ENVELOPE: write("envelope.json", envelope),
     AI_OS_ROUTES: write("routes.json", { qualification, author: { catalogEntry: live(entry, "implement") }, reviewers: [{ catalogEntry: live(kimi, "review") }] }),
   };
@@ -45,6 +48,10 @@ try {
   const ready = await m1Preflight({ env: baseEnv, run: tools() });
   assert.deepEqual(ready.checks.filter((check) => check.status !== "ok").map((check) => check.name), [], JSON.stringify(ready.checks));
   assert.equal(ready.ready, true);
+  const attested = observeIdentity({ host: "codex", hostVersion: "desktop", sessionId: "thread-1", requestedModel: "gpt-5.6-luna", observedModel: "gpt-5.6-luna", provider: "openai", evidenceSource: "owner-attested-chat" });
+  assert.equal(attested.verified, true);
+  assert.equal(attested.family, "openai");
+  assert.equal(attested.evidenceSource, "owner-attested-chat", "owner attestation stays distinct from host-observed identity");
   assert.ok(!JSON.stringify(ready).includes("\"c\"") && !JSON.stringify(ready).includes("dop_"), "no secret values in output");
 
   const statusOf = (result, name) => result.checks.find((check) => check.name === name).status;
@@ -79,6 +86,62 @@ try {
   assert.equal(statusOf(wrongEnv, "convex-service"), "failed");
   const remoteHttp = await m1Preflight({ env: { ...baseEnv, AI_OS_CONVEX_URL: "http://happy-otter-1.convex.cloud" }, run: tools() });
   assert.equal(statusOf(remoteHttp, "convex-service"), "failed", "loopback allowance never permits remote http");
+  assert.deepEqual(selectLiveTasks(undefined).map(({ id }) => id), ["be-01-build", "ag-01-build", "lp-01-build"]);
+  assert.deepEqual(selectLiveTasks("lp-01-build,be-01-build").map(({ id }) => id), ["be-01-build", "lp-01-build"], "selected retries retain canonical order");
+  assert.equal(resolveLiveTaskWallMs(undefined, { limits: { wallMs: 90_000_000 } }), 900_000, "the approved 15-minute per-task limit is the live default");
+  assert.equal(resolveLiveTaskWallMs(300_000, { limits: { wallMs: 90_000_000 } }), 300_000, "an explicit narrower wall limit is honored");
+  assert.throws(() => resolveLiveTaskWallMs(900_001, { limits: { wallMs: 900_000 } }), /approved envelope wallMs/);
+  assert.deepEqual(durableTaskReceipt({ sharedTaskId: "tasks:opaque-123", attempts: [{ attemptId: "attempts:opaque-456" }, { status: "orientation" }] }), {
+    sharedTaskId: "tasks:opaque-123",
+    attemptIds: ["attempts:opaque-456"],
+  }, "live report projection retains exact durable IDs needed for safe reconciliation");
+  assert.ok(guidanceForTask("be-01-build").some((item) => item.includes("Do not create helper, smoke, test, config or scratch files")));
+  const backendGuidance = guidanceForTask("be-01-build");
+  assert.ok(backendGuidance.some((item) => item.includes("same-key idempotency replay") && item.includes("author.username")));
+  assert.ok(backendGuidance.some((item) => item.includes("422 field errors") && item.includes("array")));
+  assert.ok(backendGuidance.some((item) => item.includes("204") && item.includes("no response body")));
+  const agentGuidance = guidanceForTask("ag-01-build");
+  assert.ok(agentGuidance.some((item) => item.includes("before every individual model call")));
+  assert.ok(agentGuidance.some((item) => item.includes("whole-word matching")));
+  assert.ok(agentGuidance.some((item) => item.includes("Unicode letters and numbers")));
+  assert.ok(agentGuidance.some((item) => item.includes("Unicode NFC normalization") && item.includes("explicit task requirement")));
+  assert.ok(agentGuidance.some((item) => item.includes("normalized content") && item.includes("equality")));
+  assert.ok(agentGuidance.some((item) => item.includes("state.json as docs: [{ id, text }]") && item.includes("passages: [{ id, text }]")));
+  assert.ok(agentGuidance.some((item) => item.includes("brief.json as { sentences: [...] }") && item.includes("earlier live 9/9 candidate")));
+  assert.ok(agentGuidance.some((item) => item.includes("Passage <passageId>:") && item.includes("without appending extraction schema")));
+  assert.ok(agentGuidance.some((item) => item.includes("Question: <question>") && item.includes("accepted-observations JSON")));
+  assert.ok(agentGuidance.some((item) => item.includes("brief-stage exception as resumable") && item.includes("same inputDir and stateDir")));
+  assert.ok(agentGuidance.some((item) => item.includes("\\nReturn JSON {\"sentences\":[{\"text\":\"...\",\"citations\":[\"passageId\"]}]}") && item.includes("scripted evaluator")));
+  assert.ok(agentGuidance.some((item) => item.includes("Return JSON") && item.includes("sentences") && item.includes("citations")));
+  assert.ok(agentGuidance.some((item) => item.includes("resolves with a valid response after the signal aborts") && item.includes("checkpoint that completed extraction") && item.includes("do not discard it")));
+  assert.ok(agentGuidance.some((item) => item.includes("malformed extraction") && item.includes("continue")));
+  assert.ok(agentGuidance.some((item) => item.includes("wrong-typed required field") && item.includes("retry")));
+  assert.ok(agentGuidance.some((item) => item.includes("Parse the complete model response as JSON") && item.includes("do not salvage")));
+  assert.ok(agentGuidance.some((item) => item.includes("Drop an entire brief sentence") && item.includes("any citation")));
+  assert.ok(agentGuidance.some((item) => item.includes("Write state checkpoints atomically") && item.includes("rename")));
+  assert.ok(agentGuidance.some((item) => item.includes("normalized input-document identity") && item.includes("stale")));
+  assert.equal(stopAfterUncertainEffects([]), null);
+  assert.match(stopAfterUncertainEffects([{ id: "permit-1", role: "review" }]), /stopped before the next task/);
+  const quarantined = persistQuarantinedPartialArtifact({
+    directory: path.join(dir, "private-artifacts"),
+    runId: "run-1",
+    taskId: "be-01-build",
+    round: 1,
+    partial: { status: "captured", candidateEligible: false, files: ["src/index.ts"], patchHash: "sha256:partial", patch: "private partial patch body" },
+  });
+  assert.equal(quarantined.patch, undefined, "patch bodies do not enter live reports or terminal JSON");
+  assert.equal(fs.readFileSync(quarantined.artifact.path, "utf8"), "private partial patch body");
+  assert.equal(fs.statSync(quarantined.artifact.path).mode & 0o077, 0, "partial patch is owner-only");
+  assert.equal(fs.statSync(path.dirname(quarantined.artifact.path)).mode & 0o077, 0, "partial patch directory is owner-only");
+  assert.ok(agentGuidance.some((item) => item.includes("model.complete exception: stop immediately")), "model exceptions must not be retried as malformed output");
+  assert.ok(agentGuidance.some((item) => item.includes("persist completed passage checkpoints before returning failed")), "completed extraction work must survive a model exception");
+  assert.ok(agentGuidance.some((item) => item.includes("same inputDir and stateDir, skip extraction, retry the brief")), "brief exceptions must resume from durable extraction state");
+  assert.throws(() => selectLiveTasks(""), /at least one task/);
+  assert.throws(() => selectLiveTasks("  "), /at least one task/);
+  assert.throws(() => selectLiveTasks(null), /comma-separated string/);
+  assert.throws(() => selectLiveTasks(", ,"), /at least one task/);
+  assert.throws(() => selectLiveTasks("be-01-build,be-01-build"), /duplicate/);
+  assert.throws(() => selectLiveTasks("not-a-task"), /unknown task/);
 } finally {
   await service.close();
   fs.rmSync(dir, { recursive: true, force: true });

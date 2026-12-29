@@ -32,6 +32,23 @@ export function validateEndpoint(baseUrl, { allowedHosts = DO_ALLOWED_HOSTS, all
 
 const SECRET_KEYS = /^(?:authorization|api[-_]?key|token|access[-_]?key|secret|password)$/i;
 const SECRET_VALUES = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{8,}|dop_v1_[A-Za-z0-9]{16,}|do[a-z]?_v1_[A-Za-z0-9]{16,})/g;
+const SAFE_NETWORK_CODES = new Set([
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EAI_AGAIN",
+  "EADDRNOTAVAIL",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_ABORTED",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
 
 export function redact(value, secrets = []) {
   if (typeof value === "string") {
@@ -136,6 +153,17 @@ function fail(record, failure, message) {
   return record;
 }
 
+function safeNetworkCode(error) {
+  const code = error?.cause?.code;
+  return typeof code === "string" && SAFE_NETWORK_CODES.has(code) ? code : null;
+}
+
+function sanitizedFetchError(error, secret) {
+  const sanitized = new Error(redact(error?.message ?? error, [secret]));
+  sanitized.networkCode = safeNetworkCode(error);
+  return sanitized;
+}
+
 async function readSse(response, record, maxResponseBytes) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -216,13 +244,20 @@ export function createDoTransport({
   async function send(pathSuffix, init, signal) {
     const secret = credential();
     const timeout = AbortSignal.timeout(timeoutMs);
-    const response = await fetchImpl(url(pathSuffix), {
-      ...init,
-      headers: { ...(init.headers ?? {}), Authorization: `Bearer ${secret}` },
-      // Never follow redirects: the destination must stay inside the allowed scope.
-      redirect: "manual",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
+    let response;
+    try {
+      response = await fetchImpl(url(pathSuffix), {
+        ...init,
+        headers: { ...(init.headers ?? {}), Authorization: `Bearer ${secret}` },
+        // Never follow redirects: the destination must stay inside the allowed scope.
+        redirect: "manual",
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+    } catch (error) {
+      // Do not let fetch error messages escape before the host-held credential is
+      // available for exact-value redaction. Preserve only an allowlisted code.
+      throw sanitizedFetchError(error, secret);
+    }
     return { secret, response };
   }
 
@@ -263,12 +298,13 @@ export function createDoTransport({
       ({ secret, response } = await send("/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: payload }, signal));
     } catch (error) {
       const cancelled = signal?.aborted;
+      const networkCode = error?.networkCode ?? safeNetworkCode(error);
       record.status = cancelled ? "cancelled" : "uncertain";
       record.error = {
         class: "transport",
         scope: "endpoint",
         retryable: !cancelled,
-        message: redact(`${cancelled ? "cancelled after send" : "no response"}: ${error?.message ?? error}`),
+        message: redact(`${cancelled ? "cancelled after send" : "no response"}: ${error?.message ?? error}${networkCode ? ` [network code: ${networkCode}]` : ""}`),
       };
       // Sent but unanswered: the provider may have completed and billed the request.
       return record;

@@ -60,19 +60,24 @@ function amountErrors(amounts, keys, label) {
 
 // `currentGeneration(taskId)` must read the task's generation from authoritative
 // shared state; the request's own copy is only compared against it.
-export function createDispatcher({ policy, provenance, envelope, currentGeneration, now = () => Date.now() }) {
+export function createDispatcher({ policy, provenance, envelope, currentGeneration, now = () => Date.now(), budget = null }) {
   if (typeof currentGeneration !== "function") throw new Error("dispatcher needs an authoritative currentGeneration(taskId) reader");
   // Validate once and keep an immutable snapshot, so later caller mutation grants nothing.
   const frozenEnvelope = envelope ? deepFreeze(structuredClone(envelope)) : null;
   const envelopeErrors = frozenEnvelope ? validateEnvelope(frozenEnvelope) : ["no approved envelope; metered dispatch is disabled"];
-  const used = Object.fromEntries(LIMIT_KEYS.map((key) => [key, 0]));
+  const used = budget?.used ?? Object.fromEntries(LIMIT_KEYS.map((key) => [key, 0]));
+  if (budget && (typeof budget !== "object" || !budget.used || LIMIT_KEYS.some((key) => !Number.isFinite(used[key]) || used[key] < 0))) {
+    throw new Error("shared dispatch budget must contain finite non-negative usage for every limit dimension");
+  }
   const permits = new Map();
   let closed = false;
   let sequence = 0;
 
   const remaining = () => Object.fromEntries(LIMIT_KEYS.map((key) => [key, (frozenEnvelope?.limits?.[key] ?? 0) - used[key]]));
-  const charge = (amounts, sign = 1) => {
+  const publishBudget = () => budget?.onChange?.(structuredClone(used));
+  const charge = (amounts, sign = 1, { publish = true } = {}) => {
     for (const key of LIMIT_KEYS) used[key] += sign * (amounts[key] ?? 0);
+    if (publish) publishBudget();
   };
   const snapshot = (permitRecord) => deepFreeze(structuredClone(permitRecord));
   const taskPermits = (taskId) => [...permits.values()].filter((item) => item.taskId === taskId);
@@ -206,13 +211,33 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     if (usageErrors.length) throw new Error(usageErrors.join("; "));
     found.settled = settlement;
     found.outcome = outcome;
-    if (outcome === "uncertain" || !usage) {
-      found.state = outcome === "uncertain" ? "uncertain" : "settled-usage-unknown";
+    if (outcome === "uncertain") {
+      // The worker/provider process group has been drained before settle. Its
+      // elapsed wall time is therefore known even when provider effects are not.
+      // Keep all spend/token reservations, but replace reserved wall time with
+      // the measured duration so short uncertain calls do not consume a full
+      // timeout reservation on every subsequent round.
+      const charged = {
+        ...found.reserved,
+        ...(Number.isFinite(usage?.wallMs) ? { wallMs: usage.wallMs } : {}),
+      };
+      charge(found.reserved, -1, { publish: false });
+      charge(charged, 1, { publish: false });
+      publishBudget();
+      found.charged = charged;
+      found.state = "uncertain";
+      return snapshot(found);
+    }
+    if (!usage) {
+      found.state = "settled-usage-unknown";
       return snapshot(found);
     }
     const actual = { ...found.reserved, ...usage, calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs };
-    charge(found.reserved, -1);
-    charge(actual);
+    // Replace the reservation with actual usage as one ledger publication. A
+    // crash between these two adjustments must not persist a released call.
+    charge(found.reserved, -1, { publish: false });
+    charge(actual, 1, { publish: false });
+    publishBudget();
     found.charged = actual;
     found.state = outcome;
     return snapshot(found);
@@ -226,12 +251,13 @@ export function createDispatcher({ policy, provenance, envelope, currentGenerati
     if (usageErrors.length) throw new Error(usageErrors.join("; "));
     if (observed === "unknown") return snapshot(found);
     if (observed === "not-run") {
-      charge(found.reserved, -1);
-      charge({ calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs });
+      charge(found.reserved, -1, { publish: false });
+      charge({ calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs }, 1, { publish: false });
     } else if (usage) {
-      charge(found.reserved, -1);
-      charge({ ...found.reserved, ...usage, calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs });
+      charge(found.reserved, -1, { publish: false });
+      charge({ ...found.reserved, ...usage, calls: found.reserved.calls, retries: found.reserved.retries, repairs: found.reserved.repairs }, 1, { publish: false });
     }
+    publishBudget();
     found.state = observed === "completed" ? "reconciled-completed" : "reconciled-not-run";
     return snapshot(found);
   }

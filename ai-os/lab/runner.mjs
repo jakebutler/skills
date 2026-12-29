@@ -127,6 +127,44 @@ function countTests(output, pattern) {
   return match ? Number(match[1]) : 0;
 }
 
+function evaluatorOutputExcerpt(output) {
+  const lines = String(output).split(/\r?\n/);
+  const failures = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!/^not ok \d+(?:\s|$)/.test(lines[index])) continue;
+    let start = index;
+    for (let previous = index - 1; previous >= Math.max(0, index - 3); previous -= 1) {
+      if (/^# Subtest:/.test(lines[previous])) {
+        start = previous;
+        break;
+      }
+      if (/^(?:ok|not ok) \d+/.test(lines[previous])) break;
+    }
+    let end = index + 1;
+    while (end < lines.length && !/^# Subtest:|^1\.\.|^# (?:tests|pass|fail|cancelled|skipped|todo)\b/.test(lines[end])) end += 1;
+    const relevant = lines.slice(start, end)
+      .filter((line) => /^# Subtest:|^# \[diagnostic\]|^not ok \d+|^[\t ]+/.test(line))
+      .map((line) => line.length > 500 ? `${line.slice(0, 500)}…[line truncated]` : line);
+    failures.push(relevant.join("\n").slice(0, 1_400));
+  }
+  if (!failures.length) return String(output).slice(-2_000);
+
+  const totals = lines.filter((line) => /^# (?:tests|pass|fail|cancelled|skipped|todo)\b/.test(line));
+  const suffix = totals.length ? `\n\nTest totals:\n${totals.join("\n")}` : "";
+  const limit = 6_000;
+  let excerpt = "Evaluator failure details (bounded):\n";
+  let included = 0;
+  for (const failure of failures) {
+    const separator = included ? "\n\n" : "";
+    const room = limit - excerpt.length - suffix.length - separator.length;
+    if (room < 120) break;
+    excerpt += `${separator}${failure.slice(0, room)}`;
+    included += 1;
+  }
+  if (included < failures.length) excerpt += `\n\n${failures.length - included} additional failure block(s) omitted by the ${limit}-character diagnostic limit.`;
+  return `${excerpt.slice(0, limit - suffix.length)}${suffix}`;
+}
+
 // Rebuild the submission in a clean evaluator from the pristine scaffold, verify
 // its identity, add evaluator-owned tests and run the declared checks.
 export function evaluate(loadedTask, submission, { root = os.tmpdir(), keep = false } = {}) {
@@ -212,7 +250,7 @@ export function evaluate(loadedTask, submission, { root = os.tmpdir(), keep = fa
         tests,
         minTests: check.minTests,
         passed,
-        outputExcerpt: output.slice(-2_000),
+        outputExcerpt: evaluatorOutputExcerpt(output),
         ...(tests < check.minTests && !timedOut ? { problem: `collected ${tests} tests; ${check.minTests} required` } : {}),
       });
     }

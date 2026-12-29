@@ -7,7 +7,7 @@ import { buildCheckpoint, persistCheckpoint } from "./lifecycle.mjs";
 import { checkCoordinator, checkDelegatedRoute, currentCoordinator, recordAuthor, relevantFamilies, reserveReviewerFamily } from "./policy.mjs";
 import { buildReviewPacket, freezeCandidate, readiness, runReview } from "./review.mjs";
 import { createTelemetryLedger } from "./telemetry.mjs";
-import { prepareWorkspace, runWorker } from "./worker.mjs";
+import { appendWorkerPacketText, prepareWorkspace, runWorker } from "./worker.mjs";
 
 // M1: one complete bounded feature loop with advanced components disabled.
 // Coordinator (this process, bound to the actual Codex session) -> optional grounded
@@ -19,10 +19,37 @@ import { prepareWorkspace, runWorker } from "./worker.mjs";
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
 
+function checkpointAttempt(attempt) {
+  const checkpointed = { ...attempt };
+  if (checkpointed.quarantinedPartial && typeof checkpointed.quarantinedPartial === "object") {
+    checkpointed.quarantinedPartial = { ...checkpointed.quarantinedPartial };
+    delete checkpointed.quarantinedPartial.patch;
+  }
+  return checkpointed;
+}
+
 function commitCandidate(workspace, message) {
   const env = { PATH: process.env.PATH, HOME: workspace, GIT_AUTHOR_NAME: "ai-os-coordinator", GIT_AUTHOR_EMAIL: "coordinator@invalid", GIT_COMMITTER_NAME: "ai-os-coordinator", GIT_COMMITTER_EMAIL: "coordinator@invalid" };
   execFileSync("git", ["add", "-A"], { cwd: workspace, env });
   execFileSync("git", ["commit", "-q", "-m", message], { cwd: workspace, env });
+}
+
+function prepareCandidateRepairWorkspace({ sourceRepo, baseCommit, root, candidate }) {
+  const workspace = prepareWorkspace({ sourceRepo, baseCommit, root });
+  try {
+    if (candidate.baseCommit !== workspace.baseCommit) throw new Error("candidate base does not match the repair workspace");
+    if (sha256(candidate.patch) !== candidate.patchHash) throw new Error("candidate patch hash does not match the frozen candidate");
+    if (candidate.patch) {
+      execFileSync("git", ["apply", "--check", "--binary", "-"], { cwd: workspace.dir, input: candidate.patch, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      execFileSync("git", ["apply", "--binary", "-"], { cwd: workspace.dir, input: candidate.patch, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    }
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace.dir, encoding: "utf8" }).trim();
+    if (head !== workspace.baseCommit) throw new Error("restoring the candidate changed the repair workspace HEAD");
+    return workspace;
+  } catch (error) {
+    fs.rmSync(workspace.dir, { recursive: true, force: true });
+    throw new Error(`cannot restore the frozen candidate for repair: ${error.message}`);
+  }
 }
 
 export async function runFeatureLoop({
@@ -39,6 +66,7 @@ export async function runFeatureLoop({
   author, // { route, model, executor, qualification }
   reviewers, // [{ route, qualification }] in preference order
   transport, // DO transport for review
+  candidateEvaluator = null, // optional independent, deterministic candidate gate
   orientation = null, // { reader, question, scope, route, qualification }
   guidance = [],
   maxRepairs = 1,
@@ -47,7 +75,7 @@ export async function runFeatureLoop({
   telemetry = null,
   now = () => Date.now(),
 }) {
-  const report = { taskId: task.id, attempts: [], reviews: [], blockers: [], status: "blocked" };
+  const report = { taskId: task.id, attempts: [], reviews: [], evaluations: [], blockers: [], status: "blocked" };
   const telemetryLedger = telemetry ?? createTelemetryLedger({ now });
   const telemetrySource = { kind: "runtime", name: "feature-loop", version: "s13" };
   const telemetryPolicyVersion = sha256(JSON.stringify(policy));
@@ -57,6 +85,11 @@ export async function runFeatureLoop({
     report.blockers.push(reason);
     return report;
   };
+  // Task ids identify the fixture; the lab trial scope identifies this concrete
+  // execution. Include the latter in every idempotency key so a fresh trial of the
+  // same task is not mistaken for a replay of an earlier trial.
+  const trialKey = JSON.stringify(task.scope ?? { projectId: task.id });
+  const idempotencyKey = (operation, round = null) => JSON.stringify([operation, task.id, trialKey, round].filter((value) => value !== null && value !== undefined));
   const epoch = () => currentCoordinator(provenance)?.epoch;
   const purposeFor = (route, role) => role === "review"
     ? (route.purpose === "evaluator" ? "advanced-evaluation" : "review")
@@ -180,7 +213,7 @@ export async function runFeatureLoop({
   };
 
   // 2. Shared task state (before any delegated call, so permits fence on it).
-  const created = await state.createTask({ scope: task.scope, title: task.title, acceptance: task.acceptance, sourceIdentity: { baseCommit }, idempotencyKey: `create-${task.id}` });
+  const created = await state.createTask({ scope: task.scope, title: task.title, acceptance: task.acceptance, sourceIdentity: { baseCommit }, idempotencyKey: idempotencyKey("create") });
   report.sharedTaskId = created.taskId;
 
   // 3. Optional grounded orientation: a dispatched, accounted delegated read.
@@ -209,11 +242,20 @@ export async function runFeatureLoop({
   for (let round = 0; round <= maxRepairs; round += 1) {
     const kind = round === 0 ? "initial" : "repair";
     const assigned = await state.assignTask({ taskId: created.taskId, subject: workerSession.subject, sessionId: workerSession.sessionId });
-    const claim = await state.claimTask({ taskId: created.taskId, expectedRevision: assigned.revision, sessionId: workerSession.sessionId, leaseMs: packet.limits.wallMs * 3 + 120_000, idempotencyKey: `claim-${task.id}-${round}` });
+    const claim = await state.claimTask({ taskId: created.taskId, expectedRevision: assigned.revision, sessionId: workerSession.sessionId, leaseMs: packet.limits.wallMs * 3 + 120_000, idempotencyKey: idempotencyKey("claim", round) });
     if (claim.blocked) return finish(block(`shared state: ${claim.blocked}`));
 
-    const repairPacket = findingsForRepair.length ? { ...packet, text: `${packet.text}\n\n## Fix these review findings or failing checks\n${findingsForRepair.join("\n")}` } : packet;
-    const orientedPacket = orientationNotes.length ? { ...repairPacket, text: `${repairPacket.text}\n\n## Verified context\n${orientationNotes.join("\n")}` } : repairPacket;
+    const repairPacket = findingsForRepair.length
+      ? appendWorkerPacketText(packet, "Bounded repair instructions", [
+          "Make only the smallest targeted change needed to address the findings below; preserve already-correct behavior and avoid unrelated refactoring.",
+          "Do not rewrite whole files or repeat the original task. Finish with a concise summary.",
+          "Findings:",
+          ...findingsForRepair,
+        ].join("\n"))
+      : packet;
+    const orientedPacket = orientationNotes.length
+      ? appendWorkerPacketText(repairPacket, "Verified context", orientationNotes.join("\n"))
+      : repairPacket;
     let enteredShared = false;
     const writer = await supervised({
       attemptId: `${task.id}-writer-${round}`,
@@ -224,9 +266,9 @@ export async function runFeatureLoop({
       kind,
       generation: claim.generation,
       work: async (signal) => {
-        await state.markEntered({ attemptId: claim.attemptId, generation: claim.generation, effect: { kind: "opencode-run", model: author.model }, idempotencyKey: `enter-${task.id}-${round}` });
+        await state.markEntered({ attemptId: claim.attemptId, generation: claim.generation, effect: { kind: "opencode-run", model: author.model }, idempotencyKey: idempotencyKey("enter", round) });
         enteredShared = true;
-        return runWorker({ packet: orientedPacket, workspace, model: author.model, executor: author.executor, signal, root });
+        return runWorker({ packet: orientedPacket, workspace, model: author.model, variant: author.qualification?.effort ?? "minimal", executor: author.executor, signal, root });
       },
     });
     if (writer.denied) {
@@ -242,9 +284,31 @@ export async function runFeatureLoop({
       return finish(block(writer.denied));
     }
     const result = writer.value;
-    report.attempts.push({ round, kind, status: result.status, files: result.files ?? [], identity: result.identity?.observedModel ?? null, usage: result.usage, problems: result.problems ?? [] });
-    const outcome = result.status === "candidate-ready" ? "success" : result.status === "failed-checks" ? "failure" : "uncertain";
-    const runtimeUsage = result.usage?.reported ? { tokens: result.usage.input + result.usage.output } : null;
+    report.attempts.push({
+      round,
+      kind,
+      attemptId: claim.attemptId,
+      status: result.status,
+      rejectionKind: result.rejectionKind ?? null,
+      sessionID: result.sessionID ?? null,
+      exitCode: result.exitCode ?? null,
+      killedBy: result.killedBy ?? null,
+      eventSummary: result.eventSummary ?? null,
+      packetHash: result.packetHash ?? null,
+      identityExport: result.identityExport ?? null,
+      identityExportDiagnostic: result.identityExportDiagnostic ?? null,
+      identity: result.identity?.observedModel ?? null,
+      identityCandidates: result.identityCandidates ?? [],
+      files: result.files ?? [],
+      quarantinedPartial: result.quarantinedPartial ?? null,
+      usage: result.usage,
+      problems: result.problems ?? [],
+    });
+    const outcome = result.status === "candidate-ready" ? "success" : ["failed-checks", "rejected"].includes(result.status) ? "failure" : "uncertain";
+    const runtimeUsage = {
+      wallMs: result.wallMs,
+      ...(result.usage?.reported ? { tokens: result.usage.input + result.usage.output } : {}),
+    };
     const telemetryUsage = result.usage?.reported ? {
       inputTokens: result.usage.input,
       outputTokens: result.usage.output,
@@ -254,7 +318,7 @@ export async function runFeatureLoop({
     settle(writer, outcome, runtimeUsage, telemetryUsage);
 
     if (outcome !== "uncertain" && !writer.interrupted) {
-      const finalized = await state.finalizeAttempt({ attemptId: claim.attemptId, generation: claim.generation, outcome: outcome === "success" ? "succeeded" : "failed", result: { status: result.status, patchHash: result.patchHash ?? null }, identities: { author: result.identity?.observedModel ?? null }, nextAction: outcome === "success" ? "review" : "repair or coordinator inspection", idempotencyKey: `finalize-${task.id}-${round}` });
+      const finalized = await state.finalizeAttempt({ attemptId: claim.attemptId, generation: claim.generation, outcome: outcome === "success" ? "succeeded" : "failed", result: { status: result.status, patchHash: result.patchHash ?? null }, identities: { author: result.identity?.observedModel ?? null }, nextAction: outcome === "success" ? "review" : "repair or coordinator inspection", idempotencyKey: idempotencyKey("finalize", round) });
       if (!finalized.accepted) return finish(block("shared state quarantined the writer result (lease expired or superseded)"));
     } else {
       report.blockers.push("shared attempt left entered-unknown for reconciliation");
@@ -263,18 +327,34 @@ export async function runFeatureLoop({
     // Any incorporated code makes its family an author, verified or not.
     recordAuthor(provenance, { attemptId: writer.attemptId, identity: result.identity, role: "implement" });
     if (writer.interrupted || result.status === "interrupted") return finish(block("writer interrupted (close or cancel); effects are uncertain"));
-    if (result.status !== "candidate-ready" && result.status !== "failed-checks") return finish(block(`writer result ${result.status}: ${(result.problems ?? []).join("; ")}`));
+    if (!["candidate-ready", "failed-checks", "rejected"].includes(result.status)) return finish(block(`writer result ${result.status}: ${(result.problems ?? []).join("; ")}`));
     if (!result.identity?.verified) return finish(block("writer model identity is unverified; outside-family review cannot be established"));
     // The model that actually wrote must be the permitted, in-profile route.
     const observedRoute = checkDelegatedRoute(policy, { role: "implement", route: { ...author.route, identity: result.identity } });
     if (result.identity.observedModel !== author.route.identity.observedModel || !observedRoute.ok) {
       return finish(block(`observed writer ${result.identity.observedModel} does not match the permitted route: ${(observedRoute.reasons ?? []).join("; ")}`));
     }
+    if (result.status === "rejected") {
+      if (result.rejectionKind !== "out-of-scope") {
+        return finish(block(`writer result rejected: ${(result.problems ?? []).join("; ")}`));
+      }
+      if (round < maxRepairs) {
+        findingsForRepair = [
+          `- The previous patch was rejected by the runner: ${(result.problems ?? []).join("; ")}`,
+          `- Keep every changed file within these permitted paths: ${packet.permittedPaths.join(", ")}`,
+          "- Do not create helper, smoke, or test files outside those paths.",
+        ];
+        workspace = prepareWorkspace({ sourceRepo, baseCommit, root });
+        continue;
+      }
+      return finish(block(`writer result rejected after the bounded repair: ${(result.problems ?? []).join("; ")}`));
+    }
     lastChecks = result.checks.map((check) => ({ ...check, headTree: result.tree }));
     if (result.status === "failed-checks") {
       if (round < maxRepairs) {
-        findingsForRepair = result.checks.filter((check) => !check.passed).map((check) => `- \`${check.command}\` exited ${check.exitCode}: ${check.outputExcerpt.slice(-400)}`);
-        workspace = prepareWorkspace({ sourceRepo, baseCommit, root });
+        findingsForRepair = result.checks.filter((check) => !check.passed).map((check) => `- \`${check.command}\` exited ${check.exitCode}: ${check.outputExcerpt.slice(-2_000)}`);
+        // Failed-check workspaces remain uncommitted at the original base. Keep
+        // that implementation in place so the bounded repair can edit it.
         continue;
       }
       return finish(block("focused checks still fail after the bounded repair"));
@@ -295,17 +375,32 @@ export async function runFeatureLoop({
         qualification: reviewer.qualification,
         estimate: { tokens: 20_000, credits: 0.5, wallMs: 300_000 },
         generation: claim.generation,
-        work: (signal) => runReview({ policy, provenance, route: reviewer.route, transport, candidate, packet: reviewPacket, repoRoot: workspace.dir, signal }),
+        work: (signal) => runReview({ policy, provenance, route: reviewer.route, transport, candidate, packet: reviewPacket, repoRoot: workspace.dir, signal, reviewMode: reviewer.reviewMode ?? "general" }),
       });
       if (reviewRun.denied) {
         report.reviews.push({ reviewer: reviewer.route.id, status: "not-dispatched", problems: [reviewRun.denied] });
         continue;
       }
       const reviewed = reviewRun.value;
-      const runtimeUsage = reviewed.usage?.totalTokens ? { tokens: reviewed.usage.totalTokens } : null;
+      const runtimeUsage = {
+        wallMs: Number.isFinite(reviewRun.startedAt) ? Math.max(0, now() - reviewRun.startedAt) : reviewRun.estimate.wallMs,
+        ...(Number.isFinite(reviewed.usage?.totalTokens) ? { tokens: reviewed.usage.totalTokens } : {}),
+      };
       const telemetryUsage = reviewed.usage?.totalTokens ? { totalTokens: reviewed.usage.totalTokens } : null;
       settle(reviewRun, reviewed.status === "timeout" ? "uncertain" : ["no-findings", "findings"].includes(reviewed.status) ? "success" : "failure", runtimeUsage, telemetryUsage);
-      report.reviews.push({ reviewer: reviewer.route.id, status: reviewRun.interrupted ? "interrupted" : reviewed.status, findings: reviewed.findings.length, problems: reviewed.problems ?? [] });
+      report.reviews.push({
+        reviewer: reviewer.route.id,
+        reviewMode: reviewed.reviewMode,
+        reviewPromptVersion: reviewed.reviewPromptVersion,
+        status: reviewRun.interrupted ? "interrupted" : reviewed.status,
+        candidateId: reviewed.candidateId,
+        patchHash: reviewed.patchHash,
+        reviewReceiptHash: reviewed.receipt?.resultHash ?? null,
+        findings: reviewed.findings.length,
+        findingDetails: reviewed.findings,
+        questions: reviewed.questions ?? [],
+        problems: reviewed.problems ?? [],
+      });
       if (reviewRun.interrupted) return finish(block("review interrupted (close or cancel); no readiness"));
       reviewsOfCandidates.push(reviewed);
       if (["no-findings", "findings"].includes(reviewed.status)) {
@@ -317,19 +412,67 @@ export async function runFeatureLoop({
     if (!review) return finish(block("no eligible outside-family review completed for the frozen candidate"));
     // All reviews of this exact candidate count, so an earlier P0/P1 stays open.
     const gate = readiness({ provenance, candidate, checks: lastChecks.map((check) => ({ ...check, exitCode: check.exitCode ?? -1 })), reviews: reviewsOfCandidates });
-    report.readiness = gate;
-    if (gate.ready) {
+    let candidateEvaluation = null;
+    let evaluatorFailures = [];
+    if (candidateEvaluator) {
+      try {
+        candidateEvaluation = await candidateEvaluator(candidate);
+      } catch (error) {
+        return finish(block(`independent candidate evaluator failed to complete: ${error?.name ?? "Error"}`));
+      }
+      if (!candidateEvaluation || typeof candidateEvaluation.status !== "string") {
+        return finish(block("independent candidate evaluator returned an invalid result"));
+      }
+      const checks = (Array.isArray(candidateEvaluation.checks) ? candidateEvaluation.checks : []).map((check) => ({
+        name: check.name,
+        tests: check.tests,
+        passed: check.passed === true,
+        exitCode: check.exitCode ?? null,
+        timedOut: check.timedOut === true,
+        ...(typeof check.problem === "string" ? { problem: check.problem.slice(0, 500) } : {}),
+        ...(typeof check.outputExcerpt === "string" ? { outputExcerpt: check.outputExcerpt.slice(-6_000) } : {}),
+      }));
+      const problems = (Array.isArray(candidateEvaluation.problems) ? candidateEvaluation.problems : [])
+        .filter((problem) => typeof problem === "string")
+        .map((problem) => problem.slice(0, 500));
+      report.evaluations.push({ candidateId: candidate.id, status: candidateEvaluation.status, checks, problems });
+      if (candidateEvaluation.status !== "passed") {
+        const failedChecks = checks.filter((check) => !check.passed);
+        evaluatorFailures = failedChecks.map((check) => [
+          `- Independent evaluator check ${check.name ?? "unnamed"} failed (exit ${check.exitCode ?? "unknown"}, tests ${check.tests ?? "unknown"}).`,
+          check.problem ? `  Problem: ${check.problem}` : "",
+          check.outputExcerpt ? `  Failure output:\n${check.outputExcerpt}` : "",
+        ].filter(Boolean).join("\n"));
+        if (!evaluatorFailures.length) evaluatorFailures = (problems.length ? problems : [`independent evaluator returned ${candidateEvaluation.status}`]).map((problem) => `- ${problem}`);
+      }
+    }
+    const evaluatorPassed = !candidateEvaluator || candidateEvaluation.status === "passed";
+    const evaluatorBlockers = evaluatorPassed ? [] : [`independent evaluator ${candidateEvaluation.status}`];
+    report.readiness = { ...gate, ready: gate.ready && evaluatorPassed, blockers: [...gate.blockers, ...evaluatorBlockers] };
+    if (report.readiness.ready) {
       report.status = "ready";
       return finish(report);
     }
     const blocking = reviewsOfCandidates.filter((item) => item.candidateId === candidate.id).flatMap((item) => item.findings).filter((finding) => ["P0", "P1"].includes(finding.severity));
-    if (blocking.length && round < maxRepairs) {
-      findingsForRepair = blocking.map((finding) => `- ${finding.severity} ${finding.path}:${finding.line} ${finding.title}: ${finding.failure}`);
-      await state.reopenForRepair({ taskId: created.taskId, reason: `${blocking.length} blocking review finding(s)`, candidateId: candidate.id });
-      workspace = prepareWorkspace({ sourceRepo, baseCommit, root });
+    const reviewFailures = blocking.map((finding) => `- ${finding.severity} ${finding.path}:${finding.line} ${finding.title}: ${finding.failure}`);
+    const repairFindings = [...reviewFailures, ...evaluatorFailures];
+    if (repairFindings.length && round < maxRepairs) {
+      findingsForRepair = repairFindings;
+      const reasons = [
+        ...(blocking.length ? [`${blocking.length} blocking review finding(s)`] : []),
+        ...(evaluatorFailures.length ? [`${evaluatorFailures.length} independent evaluator failure(s)`] : []),
+      ];
+      let repairWorkspace;
+      try {
+        repairWorkspace = prepareCandidateRepairWorkspace({ sourceRepo, baseCommit, root, candidate });
+      } catch (error) {
+        return finish(block(error.message));
+      }
+      await state.reopenForRepair({ taskId: created.taskId, reason: reasons.join(" and "), candidateId: candidate.id });
+      workspace = repairWorkspace;
       continue;
     }
-    return finish(block(`not ready: ${gate.blockers.join("; ")}`));
+    return finish(block(`not ready: ${report.readiness.blockers.join("; ")}`));
   }
   return finish(block("bounded repair budget exhausted"));
 
@@ -348,7 +491,9 @@ export async function runFeatureLoop({
       usage: dispatcher.usage(),
       telemetry: telemetryLedger.snapshot(),
       reservations: [{ kind: "reviewer-family", value: provenance.reservedReviewerFamily ?? null }],
-      attempts: finalReport.attempts,
+      // Partial source stays in the owner-only local report; shared recovery
+      // evidence keeps its hash and metadata without uploading the patch body.
+      attempts: finalReport.attempts.map(checkpointAttempt),
       outstandingProcesses: [],
       uncertainEffects: dispatcher.permits().filter((item) => item.state === "uncertain").map((item) => ({ id: item.id, role: item.role })),
       stopReason: finalReport.status === "ready" ? "candidate ready for integration decision" : "blocked",

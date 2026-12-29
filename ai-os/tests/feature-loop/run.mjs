@@ -23,6 +23,7 @@ import { createStateAdapter } from "../fixtures/state-adapter.mjs";
 
 const fakeOpenCode = path.resolve(import.meta.dirname, "../fixtures/fake-opencode.mjs");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-os-feature-loop-"));
+const log = path.join(root, "fake-opencode.log");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 // Isolated synthetic project (never product code).
@@ -59,6 +60,9 @@ const server = await startFakeDoServer({
       reviewState.calls += 1;
       if (reviewState.mode === "down") return { status: 500, raw: "{}" };
       if (reviewState.mode === "hang") return { hang: true };
+      if (body.response_format?.json_schema?.name === "contract_review_result") {
+        return reply({ candidateId: candidateOf(body), verdict: "conformant", findings: [], questions: [], coverage: { filesReviewed: ["src/slugify.mjs"] }, needsExpansion: [] });
+      }
       const clean = { candidateId: candidateOf(body), verdict: "no-findings", findings: [], coverage: { filesReviewed: ["src/slugify.mjs"] }, needsExpansion: [] };
       if (reviewState.mode === "p1-then-clean" && reviewState.calls === 1) {
         return reply({ ...clean, verdict: "findings", findings: [{ severity: "P1", title: "unicode input", path: "src/slugify.mjs", line: 2, failure: "non-ASCII letters are dropped", evidence: "[^a-z0-9]" }] });
@@ -68,7 +72,7 @@ const server = await startFakeDoServer({
   },
 });
 
-async function setup({ withOrientation = false, loopRoot = null, scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {} } = {}) {
+async function setup({ withOrientation = false, loopRoot = null, scenario = "implement", reviewers: reviewerModels = ["kimi-k3"], reviewMode = "general", survivesParent = false, coordinatorHost = "codex", authorModel = "glm-5.3", fakeModel, limits = TEST_ENVELOPE_LIMITS, loopPacket = packet, stateOverrides = {}, candidateEvaluator, maxRepairs } = {}) {
   reviewState.calls = 0;
   const coordinatorIdentity = observeIdentity({ host: coordinatorHost, sessionId: "codex-session-1", observedModel: coordinatorHost === "codex" ? "gpt-6-sol" : "glm-5.3", provider: coordinatorHost === "codex" ? "openai" : "digitalocean", evidenceSource: "host-session-header" });
   const provenance = createProvenance("lab-task-1");
@@ -88,9 +92,9 @@ async function setup({ withOrientation = false, loopRoot = null, scenario = "imp
     route: makeRoute("glm-5.3"),
     model: authorModel,
     qualification: QUALIFICATION,
-    executor: createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_COUNTER: counter, ...(fakeModel ? { FAKE_OPENCODE_MODEL: fakeModel } : {}) } }),
+    executor: createProcessExecutor({ binary: process.execPath, prefixArgs: [fakeOpenCode], env: { FAKE_OPENCODE_SCENARIO: scenario, FAKE_OPENCODE_COUNTER: counter, FAKE_OPENCODE_LOG: log, ...(fakeModel ? { FAKE_OPENCODE_MODEL: fakeModel } : {}) } }),
   };
-  const reviewers = reviewerModels.map((model) => ({ route: { ...makeRoute(model, { role: "review", host: "do-transport" }), model: "loop-review" }, qualification: QUALIFICATION }));
+  const reviewers = reviewerModels.map((model) => ({ route: { ...makeRoute(model, { role: "review", host: "do-transport" }), model: "loop-review" }, qualification: QUALIFICATION, reviewMode }));
   const run = () =>
     runFeatureLoop({
       task: { id: "lab-task-1", scope, title: "slugify", acceptance: ["public tests pass"] },
@@ -107,6 +111,8 @@ async function setup({ withOrientation = false, loopRoot = null, scenario = "imp
       reviewers,
       transport,
       guidance: ["tdd"],
+      ...(candidateEvaluator ? { candidateEvaluator } : {}),
+      ...(maxRepairs === undefined ? {} : { maxRepairs }),
       root: loopRoot ?? root,
       orientation: withOrientation
         ? {
@@ -118,7 +124,7 @@ async function setup({ withOrientation = false, loopRoot = null, scenario = "imp
           }
         : null,
     });
-  return { run, provenance, dispatcher, session, state };
+  return { run, provenance, dispatcher, session, state, counter };
 }
 
 try {
@@ -143,6 +149,7 @@ try {
     assert.ok(["task-created", "assigned", "claimed", "entered", "finalized"].every((kind) => events.some((event) => event.kind === kind)));
     const stored = state.dump();
     assert.equal(stored.reviews[0].candidateId, report.candidate.id);
+    assert.deepEqual(report.attempts.map((attempt) => attempt.attemptId), stored.attempts.map((attempt) => attempt._id), "the loop report retains exact Convex attempt IDs for reconciliation");
     const checkpointArtifact = stored.artifacts.find((artifact) => artifact.kind === "checkpoint");
     assert.equal(JSON.parse(checkpointArtifact.inline).source.patchHash, report.candidate.patchHash);
     // Every delegated model call was an approved DO family; the coordinator is the only OpenAI identity.
@@ -154,13 +161,54 @@ try {
   // Review finds a P1: one bounded repair, re-review of the new candidate.
   {
     reviewState.mode = "p1-then-clean";
-    const { run, dispatcher } = await setup({ scenario: "vary" });
+    const { run, dispatcher, counter } = await setup({ scenario: "vary" });
     const report = await run();
     assert.equal(report.status, "ready", JSON.stringify(report.blockers));
     assert.deepEqual(report.attempts.map((attempt) => attempt.kind), ["initial", "repair"]);
     assert.deepEqual(report.reviews.map((review) => review.status), ["findings", "no-findings"]);
+    const invocations = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.args[0] === "run" && entry.scenario === "vary" && entry.counter === counter);
+    assert.match(invocations[1].sourceBeforeRun, /revision 0/, "review repair starts from the exact frozen candidate, not the original scaffold");
     assert.equal(dispatcher.usage().repairs, 1);
     reviewState.mode = "clean";
+  }
+
+  // The feature loop carries an opted-in bounded contract review through to its
+  // review receipt and preserves the full finding/question evidence in the report.
+  {
+    const { run } = await setup({ reviewMode: "contract" });
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.equal(report.reviews.at(-1).reviewMode, "contract");
+    assert.equal(report.reviews.at(-1).reviewPromptVersion, "contract-review-v1");
+    assert.equal(report.reviews.at(-1).findings, 0);
+    assert.deepEqual(report.reviews.at(-1).findingDetails, []);
+    assert.deepEqual(report.reviews.at(-1).questions, []);
+    assert.equal(server.requests.filter((request) => request.path === "/v1/chat/completions").at(-1).body.response_format.json_schema.name, "contract_review_result");
+  }
+
+  // A failed independent evaluator result becomes hash-bound repair guidance and
+  // the next frozen candidate must pass before the loop can report ready.
+  {
+    let evaluations = 0;
+    const { run, state } = await setup({
+      scenario: "vary",
+      candidateEvaluator: (candidate) => {
+        evaluations += 1;
+        const failed = candidate.patch.includes("// revision 0");
+        return {
+          status: failed ? "failed" : "passed",
+          checks: [{ name: "hidden-contract", tests: 3, passed: !failed, exitCode: failed ? 1 : 0, outputExcerpt: failed ? "expected revision 1 behavior; received revision 0" : "" }],
+          problems: [],
+        };
+      },
+    });
+    const report = await run();
+    assert.equal(evaluations, 2);
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.deepEqual(report.evaluations.map((entry) => entry.status), ["failed", "passed"]);
+    assert.deepEqual(report.attempts.map((attempt) => attempt.kind), ["initial", "repair"]);
+    assert.notEqual(report.attempts[0].packetHash, report.attempts[1].packetHash, "the evaluator finding is included in the repair packet hash");
+    assert.ok(state.dump().events.some((event) => event.kind === "reopened-for-repair"));
   }
 
   // Grounded orientation runs as a dispatched delegated read after the task exists.
@@ -198,10 +246,40 @@ try {
 
   // Failing focused checks: one repair round, then ready.
   {
-    const { run } = await setup({ scenario: "broken-then-fix" });
+    const { run, counter } = await setup({ scenario: "broken-then-fix" });
     const report = await run();
     assert.equal(report.status, "ready", JSON.stringify(report.blockers));
     assert.deepEqual(report.attempts.map((attempt) => attempt.status), ["failed-checks", "candidate-ready"]);
+    const invocations = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.args[0] === "run" && entry.scenario === "broken-then-fix" && entry.counter === counter);
+    assert.match(invocations[1].sourceBeforeRun, /return String\(text\)\.toLowerCase\(\);/, "failed-check repair retains the prior implementation for a targeted fix");
+  }
+
+  // A conclusively rejected out-of-scope patch is finalized as failed and gets one
+  // fresh, hash-bound repair attempt; it is not mislabeled as an unknown effect.
+  {
+    const { run, state } = await setup({ scenario: "out-of-scope-then-fix" });
+    const report = await run();
+    assert.equal(report.status, "ready", JSON.stringify(report.blockers));
+    assert.deepEqual(report.attempts.map((attempt) => attempt.status), ["rejected", "candidate-ready"]);
+    assert.notEqual(report.attempts[0].packetHash, report.attempts[1].packetHash);
+    assert.doesNotMatch(report.blockers.join(), /entered-unknown/);
+    assert.deepEqual(state.dump().attempts.map((attempt) => attempt.state), ["failed", "succeeded"]);
+  }
+
+  // A check that mutates the tested workspace is not repairable by another writer call.
+  {
+    const mutationPacket = buildWorkerPacket({
+      goal: "Implement slugify in src/slugify.mjs.",
+      permittedPaths: ["src/**"],
+      focusedChecks: [{ command: ["node", "-e", "require('node:fs').appendFileSync('src/slugify.mjs', '// changed by check')"], timeoutMs: 2_000 }],
+      limits: { wallMs: 20_000 },
+    });
+    const { run, state } = await setup({ loopPacket: mutationPacket });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    assert.equal(report.attempts.length, 1);
+    assert.equal(state.dump().attempts[0].state, "failed");
+    assert.match(report.blockers.join(), /writer result rejected after the bounded repair|writer result rejected:/);
   }
 
   // Reviewer unavailable: a blocker, never a pass.
@@ -294,6 +372,23 @@ try {
     const report = await run();
     assert.equal(report.status, "blocked");
     assert.deepEqual(report.checkpoint.checks.map((check) => check.exitCode), [-1]);
+  }
+
+  // A timed-out partial patch stays in the local diagnostic report, but its body
+  // is not copied into the shared Convex checkpoint.
+  {
+    const { run, state } = await setup({ scenario: "hang-after-write" });
+    const report = await run();
+    assert.equal(report.status, "blocked");
+    const localPartial = report.attempts[0].quarantinedPartial;
+    assert.equal(localPartial.status, "captured");
+    assert.match(localPartial.patch, /toLowerCase/);
+    const checkpointPartial = report.checkpoint.attempts[0].quarantinedPartial;
+    assert.equal(checkpointPartial.patch, undefined);
+    assert.equal(checkpointPartial.patchHash, localPartial.patchHash);
+    assert.deepEqual(checkpointPartial.files, localPartial.files);
+    const checkpointArtifact = state.dump().artifacts.find((artifact) => artifact.kind === "checkpoint").inline;
+    assert.doesNotMatch(checkpointArtifact, /toLowerCase/);
   }
 
   // Blocked before any workspace exists, with a root that does not exist yet and

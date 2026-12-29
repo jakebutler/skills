@@ -184,6 +184,43 @@ try {
   assert.equal(timedOut.effect.requestSent, true);
   assert.equal(timedOut.effect.costKnown, false);
 
+  // A fetch rejection can expose a safe OS/network code for diagnosis, but remains
+  // uncertain because the request may have reached the provider before the error.
+  const RAW_SECRET = "credential-with-an-unusual-format";
+  const networkFailure = createDoTransport({
+    baseUrl: server.baseUrl,
+    credential: () => RAW_SECRET,
+    allowedHosts: ["127.0.0.1"],
+    allowLoopbackHttp: true,
+    fetchImpl: async () => {
+      throw Object.assign(new TypeError(`fetch failed ${RAW_SECRET}`), {
+        cause: Object.assign(new Error(`sensitive detail ${RAW_SECRET}`), { code: "ECONNRESET" }),
+      });
+    },
+    authorize: () => ({ ok: true }),
+  });
+  const networkResult = await networkFailure.chat({ model: "fake-network-failure", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(networkResult.status, "uncertain");
+  assert.equal(networkResult.effect.requestSent, true);
+  assert.match(networkResult.error.message, /ECONNRESET/);
+  assert.ok(!JSON.stringify(networkResult).includes(RAW_SECRET));
+
+  const untrustedNetworkCode = createDoTransport({
+    baseUrl: server.baseUrl,
+    credential: () => RAW_SECRET,
+    allowedHosts: ["127.0.0.1"],
+    allowLoopbackHttp: true,
+    fetchImpl: async () => {
+      throw Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("sensitive detail"), { code: "OWNER_SECRET_TOKEN_1234" }),
+      });
+    },
+    authorize: () => ({ ok: true }),
+  });
+  const untrustedCodeResult = await untrustedNetworkCode.chat({ model: "fake-untrusted-network-code", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(untrustedCodeResult.status, "uncertain");
+  assert.ok(!untrustedCodeResult.error.message.includes("OWNER_SECRET_TOKEN_1234"));
+
   // Cancellation before send sends nothing; cancellation in flight is recorded.
   const preAborted = new AbortController();
   preAborted.abort();

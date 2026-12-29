@@ -122,6 +122,14 @@ export const grantScope = internalMutation({
   args: { subject: v.string(), scope, roles: v.array(v.string()) },
   handler: guarded((ctx, args, _principal, now) => core.grantScope(ctx.db, { ...args, now })),
 });
+export const revokeScope = internalMutation({
+  args: { subject: v.string(), scope },
+  handler: guarded((ctx, args, _principal) => core.revokeScope(ctx.db, args)),
+});
+export const restoreScope = internalMutation({
+  args: { subject: v.string(), scope, roles: v.array(v.string()), revoked: v.boolean() },
+  handler: guarded((ctx, args, _principal) => core.restoreScope(ctx.db, args)),
+});
 export const expireLeases = internalMutation({
   args: { taskIds: v.array(v.string()) },
   handler: guarded((ctx, args, _principal, now) => core.expireLeases(ctx.db, { ...args, now })),

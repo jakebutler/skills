@@ -178,10 +178,34 @@ export async function grantScope(db, { subject, scope, roles, now }) {
     .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", key))
     .unique();
   if (existing) {
+    const previous = { roles: [...existing.roles], revoked: Boolean(existing.revoked) };
     await db.patch(existing._id, { roles: [...new Set([...existing.roles, ...roles])], revoked: false });
-    return existing._id;
+    return { grantId: existing._id, created: false, previous };
   }
-  return db.insert("grants", { table: "grants", subject, scope, scopeKey: key, roles, revoked: false, at: now });
+  const grantId = await db.insert("grants", { table: "grants", subject, scope, scopeKey: key, roles, revoked: false, at: now });
+  return { grantId, created: true, previous: null };
+}
+
+export async function revokeScope(db, { subject, scope }) {
+  const key = scopeKey(scope);
+  const existing = await db
+    .query("grants")
+    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", key))
+    .unique();
+  if (!existing) return { revoked: false, scopeKey: key };
+  if (!existing.revoked) await db.patch(existing._id, { revoked: true });
+  return { revoked: true, scopeKey: key, grantId: existing._id };
+}
+
+export async function restoreScope(db, { subject, scope, roles, revoked }) {
+  const key = scopeKey(scope);
+  const existing = await db
+    .query("grants")
+    .withIndex("by_subject_scope", (q) => q.eq("subject", subject).eq("scopeKey", key))
+    .unique();
+  if (!existing) return { restored: false, scopeKey: key };
+  await db.patch(existing._id, { roles: [...roles], revoked: Boolean(revoked) });
+  return { restored: true, scopeKey: key, grantId: existing._id };
 }
 
 // ---- tasks ----

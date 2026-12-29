@@ -24,6 +24,12 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
   add("codex-cli", codexVersion?.status === 0 ? "ok" : "missing", codexVersion?.output.trim() || "codex CLI not found");
   const codexLogin = run("codex", ["login", "status"]);
   add("codex-login", codexLogin?.status === 0 && /logged in/i.test(codexLogin.output) ? "ok" : "missing", codexLogin ? codexLogin.output.split("\n")[0] : "unavailable");
+  const coordinatorModel = env.AI_OS_COORDINATOR_MODEL;
+  const coordinatorEffort = env.AI_OS_COORDINATOR_EFFORT;
+  const coordinatorIdentityReady = Boolean(coordinatorModel && coordinatorEffort);
+  add("coordinator-identity", coordinatorIdentityReady ? "ok" : "missing", coordinatorIdentityReady
+    ? `owner-attested session model ${coordinatorModel} (${coordinatorEffort})`
+    : "AI_OS_COORDINATOR_MODEL and AI_OS_COORDINATOR_EFFORT must record the owner's explicit session attestation");
 
   const opencodeVersion = run("opencode", ["--version"]);
   add("opencode-cli", opencodeVersion?.status === 0 ? "ok" : "missing", opencodeVersion?.output.trim() || "opencode CLI not found");
@@ -90,13 +96,14 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
     add("qualified-routes", "missing", "AI_OS_ROUTES: no author/reviewer routes with lab prequalification records");
   } else {
     try {
-      // routes: { qualification: {task,risk,language,runtime,prompt,...}, author: {catalogEntry},
-      //           reviewers: [{catalogEntry}], coordinatorFamily }
+      // routes: { qualification: {task,risk,language,runtime,prompt,...}, author: {catalogEntry}
+      //           or {route:{catalogEntry},qualification}, reviewers: [{catalogEntry}...], coordinatorFamily }
       const routes = JSON.parse(fs.readFileSync(routesPath, "utf8"));
       const problems = [];
       const planned = [["implement", "author", routes.author], ...(routes.reviewers ?? []).map((item, index) => ["review", `reviewer-${index}`, item])];
       for (const [role, label, entry] of planned) {
-        const modelId = entry?.catalogEntry?.modelId;
+        const route = entry?.route ?? entry;
+        const modelId = route?.catalogEntry?.modelId;
         let fingerprint = null;
         try {
           fingerprint = qualificationFingerprint({ ...routes.qualification, role, modelId });
@@ -104,16 +111,20 @@ export async function m1Preflight({ env = process.env, run = command } = {}) {
           problems.push(`${label}: qualification context incomplete (${error.message})`);
           continue;
         }
-        const record = entry?.catalogEntry ? qualificationFor(entry.catalogEntry, fingerprint) : null;
+        const record = route?.catalogEntry ? qualificationFor(route.catalogEntry, fingerprint) : null;
         if (!record || record.evidence?.kind === "mock") problems.push(`${label} ${modelId ?? "?"} lacks a live lab qualification for role ${role} and this task context`);
       }
       // The required review must come from outside the author's and coordinator's families.
       // Use every recorded family (derived lineages included), never the model ID alone.
-      const familiesOf = (entry) => [...new Set([...(entry?.families ?? []), ...resolveFamily(entry?.modelId).families])];
-      const authorFamilies = routes.author?.catalogEntry ? familiesOf(routes.author.catalogEntry) : [];
+      const catalogOf = (entry) => entry?.route?.catalogEntry ?? entry?.catalogEntry ?? null;
+      const familiesOf = (entry) => {
+        const catalog = catalogOf(entry) ?? entry;
+        return [...new Set([...(catalog?.families ?? []), ...resolveFamily(catalog?.modelId).families])];
+      };
+      const authorFamilies = catalogOf(routes.author) ? familiesOf(routes.author) : [];
       // This preflight is for a Codex coordinator: openai is always excluded, whatever the routes file says.
       const excluded = new Set([...authorFamilies, "openai", ...(routes.coordinatorFamily ? [routes.coordinatorFamily] : []), "unknown"]);
-      const outside = (routes.reviewers ?? []).filter((item) => familiesOf(item.catalogEntry).every((family) => !excluded.has(family)));
+      const outside = (routes.reviewers ?? []).filter((item) => familiesOf(item).every((family) => !excluded.has(family)));
       if (!outside.length) problems.push("no reviewer outside the author and coordinator families");
       add("qualified-routes", problems.length ? "failed" : "ok", problems.join("; ") || "author and outside-family reviewers prequalified for this task context");
     } catch (error) {

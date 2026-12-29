@@ -41,11 +41,13 @@ export function resolveFamily(modelId, { lineage } = {}) {
   return { family, families: [family], lineage: family === UNKNOWN_FAMILY ? "unknown" : "known" };
 }
 
-// Identity evidence that can support a family claim. Model self-description is never proof.
+// Identity provenance that can support a family claim. Model self-description is never proof.
+// An explicit owner attestation is retained distinctly from machine-observed evidence.
 export const IDENTITY_EVIDENCE_SOURCES = Object.freeze([
   "host-session-header", // e.g. codex exec/review prints model, provider and session id
   "provider-response", // the provider's response metadata names the served model
   "host-event-stream", // structured host events carrying the model id
+  "owner-attested-chat", // the owner explicitly identifies the active coordinator in this conversation
 ]);
 
 export function observeIdentity({

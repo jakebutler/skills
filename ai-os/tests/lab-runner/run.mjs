@@ -72,6 +72,36 @@ try {
     mutate(dir);
     return loadTask(dir);
   };
+  const diagnosticOutput = [
+    "# Subtest: early diagnostic sentinel",
+    "not ok 1 - early diagnostic sentinel",
+    "# [diagnostic] early model-stage sentinel",
+    "  error: EARLY_ASSERTION_SENTINEL",
+    "x".repeat(2_500),
+    "# Subtest: late diagnostic sentinel",
+    "not ok 2 - late diagnostic sentinel",
+    "  error: LATE_ASSERTION_SENTINEL",
+    "# tests 2",
+    "# pass 0",
+    "# fail 2",
+  ].join("\n");
+  const diagnosticTask = variant((dir) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
+    manifest.checks[0] = {
+      name: "diagnostic-output",
+      command: ["node", "-e", `console.log(${JSON.stringify(diagnosticOutput)});process.exitCode=1`],
+      timeoutMs: 5_000,
+      minTests: 2,
+      countPattern: "^# tests (\\d+)",
+    };
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(manifest));
+  });
+  const diagnosticResult = evaluate(diagnosticTask, submissionFromOverlay(diagnosticTask, path.join(diagnosticTask.dir, "solution"), { root }), { root });
+  assert.equal(diagnosticResult.status, "failed");
+  assert.match(diagnosticResult.checks[0].outputExcerpt, /EARLY_ASSERTION_SENTINEL/);
+  assert.match(diagnosticResult.checks[0].outputExcerpt, /early model-stage sentinel/);
+  assert.match(diagnosticResult.checks[0].outputExcerpt, /LATE_ASSERTION_SENTINEL/);
+  assert.doesNotMatch(diagnosticResult.checks[0].outputExcerpt, /x{100}/, "large irrelevant TAP output is omitted from bounded diagnostics");
   const noTests = variant((dir) => fs.writeFileSync(path.join(dir, "tests/slugify.test.mjs"), "// nothing here\n"));
   const zero = evaluate(noTests, submissionFromOverlay(noTests, path.join(noTests.dir, "solution"), { root }), { root });
   assert.equal(zero.status, "failed");

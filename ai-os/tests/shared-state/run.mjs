@@ -105,7 +105,7 @@ await run((tx) => requireScope(tx, legacySubject, { projectId: "legacy" }, "work
 // A revocation on the newer grant survives merging an active legacy grant.
 const revokedSubject = { subject: "revoked@m" };
 await run((tx) => tx.insert("grants", { table: "grants", subject: revokedSubject.subject, scope: { projectId: "legacy" }, scopeKey: "legacy|-|participant", roles: ["coordinator"], revoked: false, at: now }));
-const newerGrantId = await run((tx) => grantScope(tx, { subject: revokedSubject.subject, scope: { projectId: "legacy" }, roles: ["worker"], now }));
+const newerGrantId = (await run((tx) => grantScope(tx, { subject: revokedSubject.subject, scope: { projectId: "legacy" }, roles: ["worker"], now }))).grantId;
 await run((tx) => tx.patch(newerGrantId, { revoked: true }));
 await migrateAll("grants", 50);
 await assert.rejects(() => run((tx) => requireScope(tx, revokedSubject, { projectId: "legacy" }, "coordinator")), code(/forbidden/));
